@@ -5,7 +5,7 @@ project(cmf
   DESCRIPTION "Population venue (UDS + SPSC) and core"
   LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -94,7 +94,7 @@ add_library(cmf::dataset ALIAS dataset_lib)
 target_include_directories(dataset_lib
   PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>")
-target_compile_features(dataset_lib PUBLIC cxx_std_20)
+target_compile_features(dataset_lib PUBLIC cxx_std_23)
 target_link_libraries(dataset_lib PRIVATE Arrow::arrow_shared nlohmann_json::nlohmann_json)
 
 add_library(population_lib
@@ -113,27 +113,38 @@ add_library(cmf::population ALIAS population_lib)
 target_include_directories(population_lib
   PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>")
-target_compile_features(population_lib PUBLIC cxx_std_20)
+target_compile_features(population_lib PUBLIC cxx_std_23)
 # dataset_lib adapts into population::Tape (headers only); link both at the app.
 
 # ---------------------------------------------------------------------------
-# Transport — src/transport/ (UDS control + SPSC ring header)
+# Wire — protocol frames from cmf-projects/wire-engine. Branch dev for now.
+# Parent links the real target cmf_wire: the alias cmf::wire is created
+# inside that project and is not visible here.
+# ---------------------------------------------------------------------------
+set(CMF_WIRE_GIT "git@github.com:cmf-projects/wire-engine.git"
+    CACHE STRING "Git URL of the protocol frames")
+set(CMF_WIRE_TAG "dev" CACHE STRING "Git branch, tag, or commit of wire-engine")
+
+FetchContent_Declare(cmf_wire
+  GIT_REPOSITORY ${CMF_WIRE_GIT}
+  GIT_TAG        ${CMF_WIRE_TAG}
+  GIT_SHALLOW    TRUE)
+FetchContent_MakeAvailable(cmf_wire)
+
+# ---------------------------------------------------------------------------
+# Transport — src/transport/ (UDS control, session). The SPSC ring lives in cmf_wire.
 # ---------------------------------------------------------------------------
 add_library(transport_lib
-  src/transport/shm_queue.cc
-  src/transport/uds_framing.cc
   src/transport/uds_control.cc
-  src/transport/bus_framing.cc
   src/transport/bus_population_map.cc
-  src/transport/spsc_bus.cc
   src/transport/population_session.cc)
 add_library(cmf::transport ALIAS transport_lib)
 
 target_include_directories(transport_lib
   PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>")
-target_compile_features(transport_lib PUBLIC cxx_std_20)
-target_link_libraries(transport_lib PUBLIC cmf::population cmf::dataset spdlog::spdlog Threads::Threads)
+target_compile_features(transport_lib PUBLIC cxx_std_23)
+target_link_libraries(transport_lib PUBLIC cmf_wire cmf::population cmf::dataset spdlog::spdlog Threads::Threads)
 target_compile_definitions(transport_lib
   PUBLIC
     SPDLOG_ACTIVE_LEVEL=${CMF_SPDLOG_ACTIVE_LEVEL})
@@ -155,7 +166,7 @@ add_library(cmf::population_venue ALIAS population_venue_lib)
 target_include_directories(population_venue_lib
   PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>")
-target_compile_features(population_venue_lib PUBLIC cxx_std_20)
+target_compile_features(population_venue_lib PUBLIC cxx_std_23)
 target_link_libraries(population_venue_lib
   PUBLIC cmf::transport spdlog::spdlog
   PRIVATE tomlplusplus::tomlplusplus)
