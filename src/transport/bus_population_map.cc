@@ -175,7 +175,7 @@ void PrepareTickStorage(BusTick& out, std::size_t n_slots, std::size_t n_compone
 }
 
 void ToBusTickInto(const population::TickView& in, BusTick& out,
-                   const TickSizeByComponent& tick_sizes) {
+                   const TickSizeByComponent& tick_sizes, bool slot_observations) {
     out.pop_ts_ns = in.pop_ts_ns;
     if (out.books.size() < in.books.size()) {
         const std::size_t born = out.books.size();
@@ -198,6 +198,7 @@ void ToBusTickInto(const population::TickView& in, BusTick& out,
         const auto& slot = in.slots[si];
         BusSlotTick& st = out.slots[si];
         st.slot_id = slot.slot_id;
+        st.observe = !slot_observations || slot.observe;
         if (st.books.size() < slot.books.size()) {
             const std::size_t born = st.books.size();
             st.books.resize(slot.books.size());

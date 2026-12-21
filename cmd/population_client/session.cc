@@ -2,7 +2,7 @@
 #include "session.hpp"
 
 #include "transport/bus_framing.hpp"
-#include "transport/bus_population_map.hpp"
+#include "transport/bus_messages.hpp"
 #include "transport/spsc_bus.hpp"
 
 #include <chrono>
@@ -97,7 +97,9 @@ bool RunPopulationLoop(PopHandle& pop, const Config& cfg, EndedHub& hub) {
     encode_buf.reserve(512);
     payload.reserve(512);
 
-    EncodeBusOpenInto(MakeOpen(pop.population_id, cfg), encode_buf);
+    auto open = MakeOpen(pop.population_id, cfg);
+    open.slot_observations = pop.slot_observations;
+    EncodeBusOpenInto(open, encode_buf);
     if (!in.TrySend(BusMsgType::Open, encode_buf)) {
         pop.error = "Open send failed";
         return false;
@@ -173,7 +175,7 @@ bool RunPopulationLoop(PopHandle& pop, const Config& cfg, EndedHub& hub) {
                 pop.error = "OrdersAck reject: " + orders_ack.message;
                 return false;
             }
-            market_eof = orders_ack.message == transport::kMarketEof;
+            market_eof = orders_ack.message == transport::kMarketEofMessage;
         }
 
         EncodeBusAdvanceInto(encode_buf);
