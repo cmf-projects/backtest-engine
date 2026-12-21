@@ -1293,6 +1293,113 @@ TEST(PopulationSession, OversizeRepeatedKeyframesReportBusLimit) {
                                       std::to_string(transport::kMaxLogicalBusBytes) + " bytes"));
 }
 
+class DeepSeed : public ::testing::TestWithParam<bool> {};
+
+TEST_P(DeepSeed, SharesCommonBooksAcrossDifferentLags) {
+    const bool stamped = GetParam();
+    constexpr std::uint64_t ms = 1'000'000;
+    constexpr auto start = 100 * ms;
+    auto open = MakeTestOpen("pop-lag-seed", 32);
+    open.step_ns = 100 * ms;
+    for (auto& slot : open.slots) {
+        slot.md_lag_ns = slot.slot_id == 1 ? 20 * ms : 60 * ms;
+    }
+    open.components.resize(96, open.components.front());
+    for (std::size_t i = 0; i < open.components.size(); ++i) {
+        auto& component = open.components[i];
+        component.component_id = "SPOT" + std::to_string(i);
+        component.sec_code = component.component_id;
+    }
+
+    const auto path = TempSockPath();
+    auto listener = UdsListener::Bind(path);
+    QueueRegistry registry;
+    std::jthread server([&] {
+        const int raw = listener.AcceptTimeout(5000);
+        ASSERT_GE(raw, 0);
+        UdsConn conn(raw);
+        ASSERT_EQ(ServeCreateQueues(conn, registry).status, AckStatus::Ok);
+        SessionConfig cfg;
+        cfg.population_id = open.population_id;
+        cfg.drain_timeout_ms = 2'000;
+        cfg.make_tape = [stamped](const BusComponent& component) {
+            std::vector<Level> bids, asks;
+            for (int i = 0; i < 64; ++i) {
+                bids.push_back({100.0 - i * 0.01, 10});
+                asks.push_back({101.0 + i * 0.01, 10});
+            }
+            auto events = std::vector{Ev(1, start, bids, asks), Ev(2, start + 50 * ms, bids, asks)};
+            if (stamped && component.component_id != "SPOT0") events.pop_back();
+            for (auto& event : events) event.symbol = component.sec_code;
+            return std::make_unique<FakeTape>(std::move(events));
+        };
+        PopulationSession session(conn, registry, std::move(cfg));
+        EXPECT_EQ(session.Run(), FinishSessionStatus::ClosedByClient);
+    });
+
+    const int raw = UdsConnect(path);
+    ASSERT_GE(raw, 0);
+    UdsConn conn(raw);
+    const auto ack = RequestCreateQueues(
+        conn, CreateQueues{.population_id = open.population_id, .source_timestamps = stamped});
+    ASSERT_EQ(ack.status, AckStatus::Ok);
+    EXPECT_EQ(ack.message, stamped ? transport::kSourceTimestamps : transport::kSlotObservations);
+    SpscBus out(registry.FindOut(ack.out_queue));
+    SpscBus in(registry.FindIn(ack.in_queue));
+    ASSERT_TRUE(in.TrySend(BusMsgType::Open, EncodeBusOpen(open)));
+    BusMsgType type{};
+    std::vector<std::uint8_t> payload;
+    ASSERT_TRUE(RecvMessage(out, type, payload));
+    ASSERT_EQ(type, BusMsgType::OpenAck);
+    BusOpenAck open_ack;
+    ASSERT_TRUE(DecodeBusOpenAck(payload.data(), payload.size(), open_ack));
+    ASSERT_EQ(open_ack.status, AckStatus::Ok) << open_ack.message;
+
+    // All slots initially lag behind the first snapshot.
+    BusTick tick;
+    ASSERT_TRUE(RecvMessage(out, type, payload));
+    ASSERT_EQ(type, BusMsgType::Tick);
+    ASSERT_TRUE(DecodeBusTick(payload.data(), payload.size(), tick));
+    EXPECT_EQ(tick.pop_ts_ns, start);
+    EXPECT_EQ(tick.n_books, 0u);
+    ASSERT_EQ(tick.slots.size(), open.slots.size());
+    for (const auto& slot : tick.slots) EXPECT_EQ(slot.n_books, 0u);
+
+    // Only slot 1 sees the second snapshot. Legacy books all have equal
+    // levels. With timestamps only SPOT0 needs an individual seed.
+    ASSERT_TRUE(in.TrySend(BusMsgType::Advance, EncodeBusAdvance()));
+    ASSERT_TRUE(RecvMessage(out, type, payload));
+    ASSERT_EQ(type, BusMsgType::Tick);
+    ASSERT_TRUE(DecodeBusTick(payload.data(), payload.size(), tick));
+    EXPECT_EQ(tick.pop_ts_ns, start + 100 * ms);
+    ASSERT_EQ(tick.n_books, open.components.size() - (stamped ? 1 : 0));
+    for (std::size_t i = 0; i < tick.n_books; ++i) {
+        const auto& book = tick.books[i];
+        EXPECT_EQ(book.component_id, open.components[i + (stamped ? 1 : 0)].component_id);
+        EXPECT_EQ(book.source_ts_ns, stamped ? std::optional{start} : std::nullopt);
+        EXPECT_EQ(book.bids.size(), 64u);
+        EXPECT_EQ(book.asks.size(), 64u);
+    }
+    ASSERT_EQ(tick.slots.size(), open.slots.size());
+    for (const auto& slot : tick.slots) {
+        ASSERT_EQ(slot.n_books, stamped ? 1u : 0u);
+        if (!stamped) continue;
+        EXPECT_EQ(slot.books[0].component_id, "SPOT0");
+        EXPECT_EQ(slot.books[0].source_ts_ns, slot.slot_id == 1 ? start + 50 * ms : start);
+    }
+
+    ASSERT_TRUE(in.TrySend(BusMsgType::Advance, EncodeBusAdvance()));
+    ASSERT_TRUE(RecvMessage(out, type, payload));
+    ASSERT_EQ(type, BusMsgType::End);
+    EXPECT_TRUE(DecodeBusEnd(payload.data(), payload.size()));
+    SessionEnded ended;
+    ASSERT_TRUE(WaitSessionEnded(conn, ended));
+    EXPECT_EQ(ended.status, SessionEndStatus::Ok);
+    ASSERT_TRUE(in.TrySend(BusMsgType::Close, EncodeBusClose()));
+}
+
+INSTANTIATE_TEST_SUITE_P(LegacyAndStamped, DeepSeed, ::testing::Bool());
+
 TEST(PopulationSession, FullRingTimeoutIsFatal) {
     // First tick is larger than the ring. Nobody reads it, so the send waits
     // out drain_timeout and the session ends fatal.

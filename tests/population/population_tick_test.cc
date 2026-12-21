@@ -235,6 +235,26 @@ TEST(PopulationTick, LaggedBookKeepsItsSourceTimeAcrossOvernightJump) {
     }
 }
 
+TEST(PopulationTick, LegacySharedSeedKeepsEachSlotsVisibleSourceTime) {
+    Population pop({SlotConfig{.slot_id = 1, .md_lag_ns = 50, .delta_ns = 1},
+                    SlotConfig{.slot_id = 2, .md_lag_ns = 80, .delta_ns = 1}});
+    pop.SetSourceSnapshotKeyframes(true);
+    pop.Observe("C1", 0.01, Ev(1, 100, {{100.0, 10}}, {{101.0, 5}}));
+    pop.Observe("C1", 0.01, Ev(2, 140, {{100.0, 10}}, {{101.0, 5}}));
+    pop.StartAt(200);
+    const auto& seed = pop.MakeTick(false);
+    ASSERT_EQ(seed.books.size(), 1u);
+    for (const auto& slot : seed.slots) EXPECT_EQ(slot.n_books, 0u);
+
+    pop.AdvanceTo(210);
+    for (const auto& slot : pop.MakeTick(false).slots) EXPECT_EQ(slot.n_books, 0u);
+    pop.AdvanceTo(220);
+    const auto& next = pop.MakeTick(false);
+    EXPECT_EQ(next.slots.at(0).n_books, 0u);
+    ASSERT_EQ(next.slots.at(1).n_books, 1u);
+    EXPECT_EQ(next.slots[1].books[0].source_ts_ns, 140u);
+}
+
 TEST(PopulationTick, EqualLevelsFromDifferentSourceTimesCannotSeedSharedBook) {
     Population pop({SlotConfig{.slot_id = 1, .md_lag_ns = 50, .delta_ns = 1, .impact_lambda = 1.0},
                     SlotConfig{.slot_id = 2, .md_lag_ns = 80, .delta_ns = 1, .impact_lambda = 1.0}});

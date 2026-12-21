@@ -54,7 +54,7 @@ struct SlotTickView {
 
 struct TickView {
     std::uint64_t pop_ts_ns = 0;
-    std::vector<SharedBookView> books;  // shared seed when source time and levels agree
+    std::vector<SharedBookView> books;  // shared seed when levels and any requested source times agree
     std::vector<SlotTickView> slots;
 };
 

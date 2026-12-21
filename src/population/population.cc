@@ -501,7 +501,7 @@ namespace {
 
 }  // namespace
 
-bool Population::SeedSharedFirstTick() {
+bool Population::SeedSharedFirstTick(bool source_timestamps) {
     for (const SlotState& state : slot_state_) {
         if (!state.observe) {
             return false;
@@ -525,6 +525,7 @@ bool Population::SeedSharedFirstTick() {
         }
         const auto* seed = EffectiveView(slots_[0], component, slot_state_[0].impact[ci]);
         if (!seed) {
+            if (source_timestamps) continue;
             return false;
         }
         // EffectiveView can reuse view_scratch_ for the next slot.
@@ -533,13 +534,18 @@ bool Population::SeedSharedFirstTick() {
         book.source_ts_ns = seed->ts_ns;
         book.bids = seed->bids;
         book.asks = seed->asks;
+        bool common = true;
         for (std::size_t si = 1; si < slots_.size(); ++si) {
             const auto* other = EffectiveView(slots_[si], component, slot_state_[si].impact[ci]);
-            if (!other || book.source_ts_ns != other->ts_ns ||
+            if (!other || (source_timestamps && book.source_ts_ns != other->ts_ns) ||
                 !SameLevels(book.bids, other->bids) || !SameLevels(book.asks, other->asks)) {
-                return false;
+                // Preserve the all-or-nothing layout for legacy clients.
+                if (!source_timestamps) return false;
+                common = false;
+                break;
             }
         }
+        if (!common) continue;
         shared.push_back(std::move(book));
         shared_ci.push_back(ci);
     }
@@ -550,14 +556,17 @@ bool Population::SeedSharedFirstTick() {
             ComponentSend& send = slot_state_[si].send[ci];
             send.last_bids = shared[i].bids;
             send.last_asks = shared[i].asks;
-            send.last_source_ts_ns = shared[i].source_ts_ns;
+            // Legacy sharing is by levels only. Keep the actual source per slot
+            // so a repeated snapshot still triggers the right keyframe.
+            send.last_source_ts_ns = source_timestamps ? shared[i].source_ts_ns
+                                                      : ViewSnap(slots_[si], components_[ci])->ts_ns;
         }
     }
     tick_scratch_.books = std::move(shared);
-    return true;
+    return tick_scratch_.books.size() == components_.size();
 }
 
-const TickView& Population::MakeTick() {
+const TickView& Population::MakeTick(bool source_timestamps) {
     if (!started_) {
         throw std::logic_error("population: MakeTick before Start");
     }
@@ -578,8 +587,7 @@ const TickView& Population::MakeTick() {
             tick_scratch_.slots[i].trades.reserve(kTradeCapacity);
         }
     }
-    // Shared keyframe once, when every slot still sees the same snap.
-    const bool shared = SeedSharedFirstTick();
+    const bool all_shared = SeedSharedFirstTick(source_timestamps);
 
     for (std::size_t si = 0; si < slots_.size(); ++si) {
         const SlotConfig& cfg = slots_[si];
@@ -590,7 +598,7 @@ const TickView& Population::MakeTick() {
         slot_tick.observe = state.observe;
         slot_tick.trades.swap(state.pending);
         state.pending.clear();
-        if (shared || !state.observe) {
+        if (all_shared || !state.observe) {
             slot_tick.n_books = 0;
             continue;
         }
@@ -608,6 +616,11 @@ const TickView& Population::MakeTick() {
         for (std::size_t ci = 0; ci < components_.size(); ++ci) {
             const Component& component = components_[ci];
             if (!component.present()) {
+                continue;
+            }
+            // Before seeding, all slots had empty send state. Skip only the
+            // components already sent in this tick's shared prefix.
+            if (!tick_scratch_.books.empty() && state.send[ci].last_source_ts_ns != 0) {
                 continue;
             }
             const auto* view = EffectiveView(cfg, component, state.impact[ci]);

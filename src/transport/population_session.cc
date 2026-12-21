@@ -133,7 +133,8 @@ PopulationSession::Step PopulationSession::SendTickFromPopulation(bool market_dr
 #if CMF_HOT_LOG
     const auto t0 = std::chrono::steady_clock::now();
 #endif
-    ToBusTickInto(pop_->MakeTick(), tick_buf_, tick_sizes_, slot_observations_, source_timestamps_);
+    ToBusTickInto(pop_->MakeTick(source_timestamps_), tick_buf_, tick_sizes_,
+                  slot_observations_, source_timestamps_);
     tick_buf_.market_drain = market_drain;
 #if CMF_HOT_LOG
     const auto t1 = std::chrono::steady_clock::now();
