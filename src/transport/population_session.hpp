@@ -20,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace transport {
@@ -103,6 +104,8 @@ private:
     BusOrderBatch order_batch_buf_;         // reused by OnOrders decode
     population::OrderBatch domain_batch_;   // reused by ToOrderBatchInto
     TickSizeByComponent tick_sizes_;        // from Open.components; wire price grid
+    // Empty named tapes have no Population component but still own their Open ID.
+    std::unordered_set<std::string> skipped_named_ids_;
     std::vector<JournalHead> journals_;
 };
 

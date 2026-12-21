@@ -1,3 +1,4 @@
+#include "dataset/make_tape.hpp"
 #include "transport/bus_framing.hpp"
 #include "transport/bus_messages.hpp"
 #include "transport/population_session.hpp"
@@ -131,7 +132,7 @@ SessionConfig MakeCfg(std::string population_id, std::vector<SnapshotEvent> even
 }
 
 void ExpectOpenRejected(const std::string& population_id, BusOpen open,
-                        const std::string& message_part, std::uint64_t first_ts = 1) {
+                        const std::string& message_part, std::optional<std::uint64_t> first_ts = 1) {
     const std::string path = TempSockPath();
     auto listener = UdsListener::Bind(path);
     QueueRegistry registry;
@@ -149,8 +150,10 @@ void ExpectOpenRejected(const std::string& population_id, BusOpen open,
         if (ServeCreateQueues(conn, registry).status != AckStatus::Ok) {
             return;
         }
-        PopulationSession session(
-            conn, registry, MakeCfg(population_id, {Ev(1, first_ts, {{1.0, 1}}, {{2.0, 1}})}));
+        SessionConfig cfg;
+        cfg.population_id = population_id;
+        if (first_ts) cfg = MakeCfg(population_id, {Ev(1, *first_ts, {{1.0, 1}}, {{2.0, 1}})});
+        PopulationSession session(conn, registry, std::move(cfg));
         status = session.Run();
     });
 
@@ -177,6 +180,10 @@ void ExpectOpenRejected(const std::string& population_id, BusOpen open,
         EXPECT_EQ(type, BusMsgType::OpenAck);
         ASSERT_TRUE(DecodeBusOpenAck(payload.data(), payload.size(), open_ack));
         EXPECT_EQ(open_ack.status, AckStatus::Error);
+        if (open_ack.status != AckStatus::Error) {
+            (void)in.TrySend(BusMsgType::Close, EncodeBusClose());
+            return;
+        }
         EXPECT_FALSE(open_ack.message.empty());
 
         while (RecvMessage(out, type, payload, std::chrono::milliseconds(50))) {
@@ -1223,6 +1230,10 @@ static SessionEnded ExpectFatalOnAdvance(const BusOpen& open, SessionConfig cfg)
 
         ASSERT_TRUE(RecvMessage(out, type, payload));
         EXPECT_EQ(type, BusMsgType::Error);
+        if (type != BusMsgType::Error) {
+            (void)in.TrySend(BusMsgType::Close, EncodeBusClose());
+            return;
+        }
         transport::BusError err;
         ASSERT_TRUE(DecodeBusError(payload.data(), payload.size(), err));
         EXPECT_FALSE(err.message.empty());
@@ -1483,10 +1494,41 @@ BusOpen MakeMixedOpen() {
     return open;
 }
 
+SessionConfig MakeMixedCfg(const BusOpen& open, std::vector<SnapshotEvent> spot) {
+    SessionConfig cfg;
+    cfg.population_id = open.population_id;
+    cfg.make_tape = [spot = std::move(spot)](const BusComponent& component) mutable -> population::TapePtr {
+        if (component.component_id == "SPOT") return std::make_unique<FakeTape>(std::move(spot));
+        return dataset::MakeTape(component.dataset_path, component.sec_code);
+    };
+    return cfg;
+}
+
 TEST(PopulationSession, MixedOpenRejectsIdConflictOnFirstTick) {
     auto open = MakeMixedOpen();
     open.components.front().component_id = "SILZ5";
     ExpectOpenRejected(open.population_id, open, "conflicts with named component_id SILZ5", kJournalTs);
+}
+
+TEST(PopulationSession, MixedOpenReservesEmptyNamedTapeOnFirstTick) {
+    auto open = MakeMixedOpen();
+    auto& empty = open.components.front();
+    empty.component_id = "SILZ5";
+    empty.dataset_path = open.components.back().dataset_path;
+    empty.sec_code = "ABSENT";
+    // Use the real Feather reader. The two grids would decode 54.010 as 54.10.
+    ExpectOpenRejected(open.population_id, open, "conflicts with named component_id SILZ5", std::nullopt);
+}
+
+TEST(PopulationSession, MixedOpenReservesEmptyNamedTapeOnAdvance) {
+    auto open = MakeMixedOpen();
+    open.components.push_back(BusComponent{
+        .component_id = "SILZ5", .role = BusAssetRole::Future,
+        .dataset_path = open.components.back().dataset_path,
+        .class_code = "GLBX", .sec_code = "ABSENT", .tick_size = "0.01"});
+    auto cfg = MakeMixedCfg(open, {Ev(1, 100, {{99, 1}}, {{101, 1}})});
+    const auto ended = ExpectFatalOnAdvance(open, std::move(cfg));
+    EXPECT_NE(ended.message.find("conflicts with named component_id SILZ5"), std::string::npos);
 }
 
 TEST(PopulationSession, MixedOpenReportsIdConflictOnAdvance) {
@@ -1506,6 +1548,13 @@ TEST_P(MixedOpen, MergesBothFeedsBeforeMatchingAndDrainsAfterBothEnd) {
     const auto last = named + 4 * ms;
     const auto final_market = std::max(last, kJournalTs);
     auto open = MakeMixedOpen();
+    // An empty tape with a distinct ID must not affect the journal or the clock.
+    if (kJournalTs < named) {
+        open.components.push_back(BusComponent{
+            .component_id = "UNUSED", .role = BusAssetRole::Future,
+            .dataset_path = open.components.back().dataset_path,
+            .class_code = "GLBX", .sec_code = "ABSENT", .tick_size = "0.01"});
+    }
     open.step_ns = fixed ? 2 * ms : -1;
     open.slots[0].delta_ns = 3 * ms;
     open.slot_observations = true;
@@ -1518,7 +1567,7 @@ TEST_P(MixedOpen, MergesBothFeedsBeforeMatchingAndDrainsAfterBothEnd) {
         ASSERT_GE(raw, 0);
         UdsConn conn(raw);
         ASSERT_EQ(ServeCreateQueues(conn, registry).status, AckStatus::Ok);
-        auto cfg = MakeCfg(open.population_id, {
+        auto cfg = MakeMixedCfg(open, {
             Ev(1, named, {{99, 1}}, {{101, 1}}),
             Ev(2, named + (fixed ? 1 : 2) * ms, {{99, 1}}, {{110, 1}}),
             Ev(3, last, {{99, 1}}, {{111, 1}})});

@@ -236,6 +236,7 @@ PopulationSession::Step PopulationSession::OnOpen(const std::vector<std::uint8_t
                 if (msg.find("no rows for symbol") == std::string::npos) {
                     throw;
                 }
+                skipped_named_ids_.insert(component.component_id);
                 LOG_INFO("skip component={} symbol={} no rows", component.component_id,
                          component.sec_code);
                 continue;
@@ -361,6 +362,9 @@ void PopulationSession::DrainJournals(std::uint64_t now_ns) {
     for (JournalHead& head : journals_) {
         while (head.ok && head.event.ts_ns <= now_ns) {
             const std::string id = ComponentId(head.symbol);
+            if (skipped_named_ids_.contains(id)) {
+                throw std::invalid_argument("journal conflicts with named component_id " + id);
+            }
             if (pop_->Observe(id, head.tick, head.event)) {
                 tick_sizes_[id] = head.tick;
 #if CMF_HOT_LOG
