@@ -2,6 +2,7 @@
 #include "session.hpp"
 
 #include "transport/bus_framing.hpp"
+#include "transport/bus_population_map.hpp"
 #include "transport/spsc_bus.hpp"
 
 #include <chrono>
@@ -123,6 +124,7 @@ bool RunPopulationLoop(PopHandle& pop, const Config& cfg, EndedHub& hub) {
     std::vector<RememberedBook> books;
     books.reserve(4);
     BusOrdersAck orders_ack;
+    bool market_eof = false;
 
     for (;;) {
         if (!RecvMessage(out, type, payload)) {
@@ -153,8 +155,8 @@ bool RunPopulationLoop(PopHandle& pop, const Config& cfg, EndedHub& hub) {
         NoteBookComponents(tick, seen_books);
         NoteTrades(tick, pending, pop.stats);
 
-        MakeTakeBatch(tick, pop.stats.ticks, cfg.order_every_ticks, next_oid, pending, batch,
-                      books);
+        MakeTakeBatch(tick, pop.stats.ticks, market_eof ? 0 : cfg.order_every_ticks,
+                      next_oid, pending, batch, books);
         if (!batch.orders.empty()) {
             pop.stats.orders_sent += static_cast<int>(batch.orders.size());
             EncodeBusOrderBatchInto(batch, encode_buf);
@@ -171,6 +173,7 @@ bool RunPopulationLoop(PopHandle& pop, const Config& cfg, EndedHub& hub) {
                 pop.error = "OrdersAck reject: " + orders_ack.message;
                 return false;
             }
+            market_eof = orders_ack.message == transport::kMarketEof;
         }
 
         EncodeBusAdvanceInto(encode_buf);

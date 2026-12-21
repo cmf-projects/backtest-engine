@@ -31,6 +31,8 @@ public:
 
     [[nodiscard]] std::optional<std::uint64_t> NextArrivalAfter(std::uint64_t now_ns) const;
 
+    void CancelComponent(const std::string& component_id, std::vector<Trade>& trades);
+
     // Match orders with effective_ts <= pop_ts_ns against mutable level copies
     // (already effective if caller applied impact). Does not mutate FileBook.
     // Only orders with matching `component_id` are considered.
