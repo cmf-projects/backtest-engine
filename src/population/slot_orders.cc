@@ -89,8 +89,10 @@ std::optional<std::uint64_t> SlotOrders::NextArrivalAfter(std::uint64_t now_ns) 
 void SlotOrders::MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids,
                           std::vector<Level>& asks, double tick_size, ImpactState* impact,
                           const std::string& component_id, std::vector<Trade>& trades,
-                          bool match_resting, const SnapshotEvent& previous,
-                          const SnapshotEvent& current, PassiveFillModel model) {
+                          SnapshotEvent& previous, const SnapshotEvent& current,
+                          PassiveFillModel model) {
+    const bool new_snapshot = previous.ts_ns != current.ts_ns;
+    bool has_resting = false;
     bool bids_ready = false;
     bool asks_ready = false;
     for (WorkingOrder& working : orders_) {
@@ -108,7 +110,7 @@ void SlotOrders::MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids,
         }
         // An arrival-only tick is not another market observation. Do not refill
         // resting orders from an unchanged snapshot (including another symbol's tick).
-        if (working.rested && !match_resting) {
+        if (working.rested && !new_snapshot) {
             if (working.cancel_effective_ts_ns != 0 &&
                 working.cancel_effective_ts_ns <= pop_ts_ns) {
                 PushCancel(working, trades);
@@ -156,10 +158,6 @@ void SlotOrders::MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids,
                                trades[i].qty, pop_ts_ns);
             }
         }
-        if (working.leaves > 0) {
-            working.rested = true;
-        }
-
         if (working.tif == TimeInForce::Ioc && working.leaves > 0) {
             PushCancel(working, trades);
         }
@@ -168,8 +166,21 @@ void SlotOrders::MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids,
             working.cancel_effective_ts_ns <= pop_ts_ns) {
             PushCancel(working, trades);
         }
+        if (working.leaves > 0) {
+            working.rested = true;
+            has_resting = true;
+        }
     }
 
+    // Save the baseline only after all orders have shared this observation.
+    // An order resting for the first time also needs a baseline for the next tick.
+    if (new_snapshot && has_resting) {
+        previous.ts_ns = current.ts_ns;
+        if (model == PassiveFillModel::VisibleIncrease) {
+            previous.bids = current.bids;
+            previous.asks = current.asks;
+        }
+    }
     Reap();
 }
 

@@ -85,16 +85,10 @@ const SnapshotEvent& Component::current() const {
 void Component::SetSnapshot(const SnapshotEvent& snap) {
     if (!current_) {
         current_.emplace();
-    } else if (!updated_since_match_) {
-        // Keep the previous observation across all rows folded into one grid tick.
-        // Swap the level buffers so later updates reuse their capacity.
-        previous_match_.bids.swap(current_->bids);
-        previous_match_.asks.swap(current_->asks);
     }
     AssignSnapshot(*current_, snap);
     CombineLevelsByTick(current_->bids, tick_size_, true);
     CombineLevelsByTick(current_->asks, tick_size_, false);
-    updated_since_match_ = true;
     if (window_.empty() || snap.ts_ns > window_.head_ts_ns()) {
         window_.Append(*current_);
     }
@@ -467,15 +461,11 @@ void Population::MatchDueIfNeeded() {
             impact.ApplyTo(match_bids_scratch_, match_asks_scratch_, component.tick_size());
             state.orders.MatchDue(pop, match_bids_scratch_, match_asks_scratch_,
                                   component.tick_size(), &impact, component.component_id(),
-                                  state.pending, component.updated_since_match_,
-                                  component.previous_match_, component.current(),
+                                  state.pending, state.send[ci].previous_match, component.current(),
                                   slots_[si].passive_fill);
         }
     }
 
-    for (Component& component : components_) {
-        component.updated_since_match_ = false;
-    }
     last_match_pop_ts_ns_ = pop;
     matched_this_pop_ = true;
 }

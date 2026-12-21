@@ -300,6 +300,56 @@ TEST(MatchDue, PassiveBudgetIsFifoAndPrivateToEachSlot) {
     EXPECT_EQ(second[1].leaves, 3u);
 }
 
+TEST(MatchDue, OtherSlotArrivalDoesNotResetPassiveVolumeBetweenGridTicks) {
+    auto quote = [](std::uint64_t ts, double ask) {
+        auto snap = Ev(ts, 1);
+        snap.bids = {{99.0, 1}};
+        snap.asks = {{ask, 1}};
+        return snap;
+    };
+    for (bool other_arrival : {false, true}) {
+        SCOPED_TRACE(other_arrival);
+        auto tape = std::make_unique<FakeTape>(std::vector{
+            quote(100, 101), quote(200, 100), quote(250, 101), quote(300, 100)});
+        Population pop("C1", 1.0, std::move(tape),
+                       {{.slot_id = 1, .delta_ns = 10, .impact_lambda = 1e-5},
+                        {.slot_id = 2, .delta_ns = 50, .impact_lambda = 1e-5}});
+        pop.SetStepNs(100);
+        pop.Start();
+        (void)pop.MakeTick();
+        OrderBatch batch;
+        batch.orders = {PassiveBuy(1, 2)};
+        ASSERT_FALSE(pop.Submit(batch).HasFailure());
+        ASSERT_TRUE(pop.Advance());  // DAY rests at 110.
+        EXPECT_TRUE(pop.MakeTick().slots[0].trades.empty());
+        ASSERT_TRUE(pop.Advance());
+        const auto& first = pop.MakeTick();
+        ASSERT_EQ(first.pop_ts_ns, 200u);
+        const auto& trades = first.slots[0].trades;
+        ASSERT_EQ(trades.size(), 1u);
+        EXPECT_EQ(trades[0].exec_type, ExecType::Fill);
+        EXPECT_EQ(trades[0].qty, 1u);
+        EXPECT_EQ(trades[0].leaves, 1u);
+
+        if (other_arrival) {
+            batch.orders = {{2, 1, "C1", Side::Buy, 90.0, 1, TimeInForce::Ioc}};
+            ASSERT_FALSE(pop.Submit(batch).HasFailure());
+            ASSERT_TRUE(pop.Advance());
+            const auto& middle = pop.MakeTick();
+            ASSERT_EQ(middle.pop_ts_ns, 250u);
+            EXPECT_TRUE(middle.slots[0].trades.empty());
+            ASSERT_EQ(middle.slots[1].trades.size(), 1u);
+            EXPECT_EQ(middle.slots[1].trades[0].exec_type, ExecType::Cancel);
+        }
+        ASSERT_TRUE(pop.Advance());
+        const auto& last = pop.MakeTick();
+        ASSERT_EQ(last.pop_ts_ns, 300u);
+        EXPECT_TRUE(last.slots[0].trades.empty());
+        ASSERT_NE(pop.SlotBook(1)->FindLive(1), nullptr);
+        EXPECT_EQ(pop.SlotBook(1)->FindLive(1)->leaves, 1u);
+    }
+}
+
 TEST(MatchDue, PassiveAndAggressiveShareTheEventWithoutDoubleImpact) {
     auto tape = std::make_unique<FakeTape>(std::vector{Ev(100, 1), Cross(200, 2)});
     Population pop("C1", 0.01, std::move(tape),

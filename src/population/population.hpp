@@ -50,9 +50,7 @@ private:
     std::size_t index_ = 0;
     double tick_size_ = 0.0;
     std::optional<SnapshotEvent> current_;
-    SnapshotEvent previous_match_;
     TapeWindow window_;
-    bool updated_since_match_ = false;
 };
 
 // Bundle population (1…kMaxComponents): one pop_ts, per-component FileBook/TapeWindow,
@@ -124,6 +122,9 @@ public:
 
 private:
     struct ComponentSend {
+        // Unlagged file observation for this slot's resting orders, independent
+        // of the lagged, impact-adjusted levels sent to the client.
+        SnapshotEvent previous_match;
         bool has_sent = false;
         std::vector<Level> last_bids;
         std::vector<Level> last_asks;
