@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
@@ -174,6 +175,31 @@ TEST(PopulationTick, SourceKeyframesUseLatestVisibleSnapshotOnGrid) {
     ASSERT_EQ(visible.books[0].bids.size(), 1u);
     EXPECT_EQ(visible.books[0].bids[0].qty, 7u);  // 140 visible, 180 still hidden.
     EXPECT_FALSE(pop.Advance());  // No extra ticks to drain lagged books.
+}
+
+TEST(PopulationTick, LaggedSnapshotStaysInItsSourceSession) {
+    constexpr std::uint64_t second = 1'000'000'000;
+    const auto visible_ticks = [&](std::initializer_list<std::uint64_t> times) {
+        std::vector<SnapshotEvent> events;
+        for (const auto t : times) {
+            events.push_back(Ev(events.size() + 1, t * second, {{100.0, 1}}, {{101.0, 1}}));
+        }
+        Population pop("C1", 0.01, std::make_unique<FakeTape>(std::move(events)),
+                       {SlotConfig{.slot_id = 1, .md_lag_ns = 20 * second, .delta_ns = 1}});
+        pop.SetSourceSnapshotKeyframes(true);
+        pop.Start();
+        std::vector<std::uint64_t> updates;
+        do {
+            const auto& tick = pop.MakeTick();
+            if (!tick.books.empty() || tick.slots[0].n_books != 0) {
+                updates.push_back(tick.pop_ts_ns / second);
+            }
+        } while (pop.Advance());
+        return updates;
+    };
+    EXPECT_EQ(visible_ticks({100, 130, 150, 300}), (std::vector<std::uint64_t>{130, 150, 300}));
+    EXPECT_EQ(visible_ticks({100, 130, 150}), (std::vector<std::uint64_t>{130, 150}));
+    EXPECT_TRUE(visible_ticks({300}).empty());  // No pending 150s snapshot in a new session.
 }
 
 TEST(PopulationTick, LagHidesBookSoFirstTickIsNotShared) {
