@@ -9,7 +9,6 @@
 #include "transport/bus_population_map.hpp"
 #include "transport/log.hpp"
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -115,14 +114,14 @@ FinishSessionStatus PopulationSession::FinishFatal(ErrorCode reason, std::string
                          cfg_.drain_timeout_ms, close_already_seen, cfg_.shutdown);
 }
 
-bool PopulationSession::MarketExhausted() const {
-    if (pop_->HasPendingCommonTick()) {
-        return false;
+std::optional<std::uint64_t> PopulationSession::NextMarketTs() const {
+    auto pending = pop_->NextTapeTs();
+    for (const JournalHead& head : journals_) {
+        if (head.ok && (!pending || head.event.ts_ns < *pending)) {
+            pending = head.event.ts_ns;
+        }
     }
-    return journals_.empty()
-        ? pop_->TapeExhausted()
-        : std::none_of(journals_.begin(), journals_.end(),
-                       [](const JournalHead& head) { return head.ok; });
+    return pending;
 }
 
 PopulationSession::Step PopulationSession::SendTickFromPopulation(bool market_drain) {
@@ -256,31 +255,19 @@ PopulationSession::Step PopulationSession::OnOpen(const std::vector<std::uint8_t
         if (open.step_ns == 0 || open.step_ns < -1) {
             throw std::runtime_error("bad step_ns");
         }
+        auto slots = ToSlotConfigs(open.slots);
         if (specs.empty()) {
-            std::uint64_t start = 0;
-            bool any = false;
-            for (const JournalHead& head : journals_) {
-                if (!head.ok) {
-                    continue;
-                }
-                if (!any || head.event.ts_ns < start) {
-                    start = head.event.ts_ns;
-                    any = true;
-                }
-            }
-            if (!any) {
-                throw std::runtime_error("journals have no rows");
-            }
-            pop_ = std::make_unique<population::Population>(ToSlotConfigs(open.slots));
-            pop_->SetStepNs(open.step_ns);
-            DrainJournals(start);
-            pop_->StartAt(start);
+            pop_ = std::make_unique<population::Population>(std::move(slots));
         } else {
-        pop_ = std::make_unique<population::Population>(std::move(specs),
-                                                        ToSlotConfigs(open.slots));
-        pop_->SetStepNs(open.step_ns);
-        pop_->Start();
+            pop_ = std::make_unique<population::Population>(std::move(specs), std::move(slots));
         }
+        pop_->SetStepNs(open.step_ns);
+        const auto start = NextMarketTs();
+        if (!start) {
+            throw std::runtime_error("journals have no rows");
+        }
+        DrainJournals(*start);
+        pop_->StartAt(*start);
         pop_->SetSourceSnapshotKeyframes(cfg_.source_snapshot_keyframes);
         LOG_INFO("population started pop_ts={} components={} step_ns={} delta_ns={} source_snapshot_keyframes={}",
                  pop_->clock().pop_ts_ns(), open.components.size(), open.step_ns,
@@ -332,7 +319,7 @@ PopulationSession::Step PopulationSession::OnOrders(const std::vector<std::uint8
               order_batch_buf_.cancels.size());
 #endif
     auto ack = MakeOrdersAckOk();
-    if (MarketExhausted()) {
+    if (!pop_->HasPendingCommonTick() && !NextMarketTs()) {
         ack.message = kMarketEofMessage;
     }
     EncodeBusOrdersAckInto(ack, encode_buf_);
@@ -368,11 +355,14 @@ namespace {
 }  // namespace
 
 void PopulationSession::DrainJournals(std::uint64_t now_ns) {
+    if (journals_.empty()) {
+        return;
+    }
     for (JournalHead& head : journals_) {
         while (head.ok && head.event.ts_ns <= now_ns) {
             const std::string id = ComponentId(head.symbol);
-            tick_sizes_[id] = head.tick;
             if (pop_->Observe(id, head.tick, head.event)) {
+                tick_sizes_[id] = head.tick;
 #if CMF_HOT_LOG
                 std::fprintf(stderr, "instrument arrive %s\n", id.c_str());
 #endif
@@ -389,25 +379,6 @@ void PopulationSession::DrainJournals(std::uint64_t now_ns) {
     }
 }
 
-bool PopulationSession::AdvanceJournals() {
-    std::optional<std::uint64_t> pending;
-    for (const JournalHead& head : journals_) {
-        if (!head.ok) {
-            continue;
-        }
-        if (!pending.has_value() || head.event.ts_ns < *pending) {
-            pending = head.event.ts_ns;
-        }
-    }
-    const auto next = pop_->NextAdvanceTs(pending);
-    if (!next) {
-        return false;
-    }
-    DrainJournals(*next);
-    pop_->AdvanceTo(*next);
-    return true;
-}
-
 PopulationSession::Step PopulationSession::OnAdvance(const std::vector<std::uint8_t>& payload) {
     if (!DecodeBusAdvance(payload.data(), payload.size())) {
         return FinishFatal(ErrorCode::Internal, "bad Advance", false);
@@ -418,17 +389,20 @@ PopulationSession::Step PopulationSession::OnAdvance(const std::vector<std::uint
 #if CMF_HOT_LOG
     const auto t0 = std::chrono::steady_clock::now();
 #endif
-    // Check before advancing. The final common tick still accepts orders,
-    // even when advancing to it consumes the last input row.
-    const bool market_drain = slot_observations_ && MarketExhausted();
-    const bool stepped = journals_.empty() ? pop_->Advance() : AdvanceJournals();
-    if (!stepped) {
+    // The final common observation still accepts orders, even if it consumes
+    // the last input row. Only subsequent arrivals are drain ticks.
+    const auto market = NextMarketTs();
+    const bool market_drain = slot_observations_ && !market && !pop_->HasPendingCommonTick();
+    const auto next = pop_->NextAdvanceTs(market);
+    if (!next) {
         EncodeBusEndInto(encode_buf_);
         if (!SendOut(BusMsgType::End, encode_buf_)) {
             return FinishFatal(ErrorCode::Internal, "End send failed", false);
         }
         return FinishOk(ErrorCode::Unspecified, "tape end", false);
     }
+    DrainJournals(*next);
+    pop_->AdvanceTo(*next);
     const Step step = SendTickFromPopulation(market_drain);
 #if CMF_HOT_LOG
     const auto t1 = std::chrono::steady_clock::now();

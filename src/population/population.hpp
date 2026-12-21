@@ -84,7 +84,11 @@ public:
         std::optional<std::uint64_t> market_ts);
     // An arrival can consume the final row before every slot observes it.
     [[nodiscard]] bool HasPendingCommonTick() const { return next_common_ts_.has_value(); }
-    [[nodiscard]] bool TapeExhausted() const { return merge_ && !merge_->PeekTs(); }
+    // Named tapes only. The session also considers each journal's next row.
+    [[nodiscard]] std::optional<std::uint64_t> NextTapeTs() const {
+        return merge_ ? merge_->PeekTs() : std::nullopt;
+    }
+    [[nodiscard]] bool TapeExhausted() const { return merge_ && !NextTapeTs(); }
 
     // -1: market events and order/cancel arrivals.
     // > 0: fixed observation grid plus exact order/cancel arrivals. Arrivals
@@ -95,14 +99,16 @@ public:
     // Emit a keyframe for each newly visible source timestamp, including repeats.
     void SetSourceSnapshotKeyframes(bool enabled) { source_snapshot_keyframes_ = enabled; }
 
-    // No tapes. The session feeds snaps as rows arrive and drops them after expiry.
+    // Journal-only population. A population with named tapes also accepts journals.
     explicit Population(std::vector<SlotConfig> slots);
+    // The session supplies journal rows through ts_ns via Observe. Both calls
+    // also consume all named tape rows through ts_ns before the next MakeTick.
     void StartAt(std::uint64_t ts_ns);
     void AdvanceTo(std::uint64_t ts_ns);
     // Creates the component on the first snap. Later snaps reuse that slot.
     // True when this call allocated the slot.
     bool Observe(const std::string& component_id, double tick_size, const SnapshotEvent& snap);
-    // Drops components whose symbol date is strictly before the clock's calendar day.
+    // Only journal components expire by the date in their symbol.
     void DropExpired(std::uint64_t now_ns);
 
     [[nodiscard]] bool started() const noexcept { return started_; }
@@ -161,6 +167,9 @@ private:
     [[nodiscard]] const SnapshotEvent* EffectiveView(const SlotConfig& cfg,
                                                     const Component& component,
                                                     const ImpactState& impact);
+    // Named components occupy a fixed prefix. Journal components are appended.
+    [[nodiscard]] std::size_t NamedCount() const { return merge_ ? merge_->component_count() : 0; }
+    void DrainTapesThrough(std::uint64_t ts_ns);
     void ApplyMergedStep(const MergedStep& step);
     void TrimWindowForLags();
     void MatchDueIfNeeded();

@@ -76,10 +76,9 @@ private:
     [[nodiscard]] Step OnOrders(const std::vector<std::uint8_t>& payload);
     [[nodiscard]] Step OnAdvance(const std::vector<std::uint8_t>& payload);
 
-    [[nodiscard]] bool MarketExhausted() const;
+    [[nodiscard]] std::optional<std::uint64_t> NextMarketTs() const;
     [[nodiscard]] Step SendTickFromPopulation(bool market_drain);
     [[nodiscard]] population::TapePtr MakeTape(const BusComponent& component) const;
-    [[nodiscard]] bool AdvanceJournals();
     void DrainJournals(std::uint64_t now_ns);
 
     struct JournalHead {
