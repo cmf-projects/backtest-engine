@@ -219,6 +219,11 @@ void Population::DropExpired(std::uint64_t now_ns) {
         if (expiry > 0 && today > expiry) {
             for (SlotState& slot : slot_state_) {
                 slot.orders.CancelComponent(id, slot.pending);
+                // Expiry runs after scheduling and before AdvanceTo. Only a
+                // surviving arrival can make this a private observation tick.
+                if (slot.next_arrival == now_ns) {
+                    slot.next_arrival = slot.orders.NextArrivalAfter(clock_.pop_ts_ns());
+                }
             }
             components_.erase(components_.begin() + static_cast<std::ptrdiff_t>(i));
             for (std::size_t j = i; j < components_.size(); ++j) {

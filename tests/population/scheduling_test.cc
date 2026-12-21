@@ -56,6 +56,7 @@ public:
         while (index_ < events_.size() && events_[index_].ts_ns <= *next) {
             pop->Observe("C1", 0.01, events_[index_++]);
         }
+        pop->DropExpired(*next);
         pop->AdvanceTo(*next);
         return true;
     }
@@ -347,6 +348,59 @@ TEST(SchedulingJournal, ExpiryCancelsInFlightAndRestingOrdersBeforeEnd) {
         }
     }
     EXPECT_FALSE(pop.NextAdvanceTs(std::nullopt));
+}
+
+TEST(SchedulingJournal, ExpiryOnlyDeliversCancelUnlessAnotherArrivalSurvives) {
+    // UTC midnight is +5 ms. C1 crosses the resting buy only between grid ticks.
+    constexpr auto offset = 1'767'312'000'000'000'000ULL - 5 * kMs - kStart;
+    const std::string expiring = "X20260101";
+    enum class Arrival { None, Order, Cancel };
+    for (bool foreign_order : {false, true}) {
+        for (auto arrival : {Arrival::None, Arrival::Order, Arrival::Cancel}) {
+            SCOPED_TRACE(::testing::Message() << "foreign=" << foreign_order
+                                              << " arrival=" << static_cast<int>(arrival));
+            Replay replay({Quote(offset, 101), Quote(offset + 7 * kMs, 100),
+                           Quote(offset + 9 * kMs, 101)}, true, 10 * kMs,
+                          {{.slot_id = 1, .delta_ns = 4 * kMs},
+                           {.slot_id = 2, .delta_ns = 6 * kMs}});
+            replay.Submit(Buy(1, 100));
+            if (foreign_order) replay.Submit(Buy(1, 98, 1, 2, TimeInForce::Ioc));
+            replay.pop->Observe(expiring, 0.01, Quote(offset + 4 * kMs, 101));
+            ASSERT_TRUE(replay.Advance());
+            ASSERT_EQ(replay.pop->MakeTick().pop_ts_ns, kStart + offset + 4 * kMs);
+
+            OrderBatch batch;
+            batch.orders = {Buy(2, 98)};
+            batch.orders.front().component_id = expiring;
+            if (arrival == Arrival::Order) {
+                batch.orders.push_back(Buy(3, 98, 1, 1, TimeInForce::Ioc));
+            }
+            if (arrival == Arrival::Cancel) batch.cancels.push_back({1, 1});
+            ASSERT_FALSE(replay.pop->Submit(batch).HasFailure());
+
+            // A foreign arrival can trigger expiry at +6 instead of +8.
+            using Report = std::tuple<std::uint64_t, std::uint64_t, ExecType>;
+            std::vector<Report> expected{{(foreign_order ? 6 : 8) * kMs, 2, ExecType::Cancel}};
+            if (arrival != Arrival::None) {
+                // A valid cancel also observes C1. Matching precedes cancellation.
+                expected.emplace_back(8 * kMs, 1, ExecType::Fill);
+            }
+            if (arrival == Arrival::Order) expected.emplace_back(8 * kMs, 3, ExecType::Cancel);
+
+            std::vector<Report> reports;
+            while (replay.Advance()) {
+                const auto& tick = replay.pop->MakeTick();
+                const auto elapsed = tick.pop_ts_ns - kStart - offset;
+                const auto& slot = tick.slots[0];
+                if (elapsed == 6 * kMs || arrival == Arrival::None) EXPECT_EQ(slot.n_books, 0u);
+                for (const auto& trade : slot.trades) {
+                    reports.emplace_back(elapsed, trade.client_order_id, trade.exec_type);
+                }
+            }
+            EXPECT_EQ(reports, expected);
+            EXPECT_EQ(replay.pop->SlotBook(1)->LiveCount(), arrival == Arrival::None ? 1u : 0u);
+        }
+    }
 }
 
 TEST(SchedulingSlots, EachSlotArrivesAtItsOwnDelay) {
