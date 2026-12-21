@@ -28,6 +28,7 @@ private:
     std::string path_;
     std::string only_symbol_;
     std::ifstream file_;
+    std::uint64_t line_number_ = 0;
     std::string line_;                       // reused by getline
     population::SnapshotEvent parse_event_;  // reused parse scratch (keeps capacity)
     population::SnapshotEvent pending_;      // first event / Next() scratch

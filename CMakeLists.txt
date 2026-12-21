@@ -242,7 +242,8 @@ if(CMF_BUILD_TESTS)
   gtest_discover_tests(transport_tests)
 
   add_executable(dataset_tests
-    tests/dataset/feather_tape_test.cc)
+    tests/dataset/feather_tape_test.cc
+    tests/dataset/jsonl_tape_test.cc)
   target_link_libraries(dataset_tests PRIVATE
     cmf::dataset
     GTest::gtest_main)

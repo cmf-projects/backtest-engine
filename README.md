@@ -115,12 +115,16 @@ POPULATION_SEC_CODE=MGCZ5 POPULATION_TICK_SIZE=0.1 make population-smoke POPULAT
 POPULATION_SEC_CODE=SILZ5 POPULATION_TICK_SIZE=0.005 make population-client POPULATION_DATASET=data
 ```
 
-Snapshot JSONL (one object per line):
-
-Example row:
+Snapshot JSONL uses one object per line. Spaces and tabs around separators are
+optional. The loader preserves spaces inside symbols and skips blank lines.
+Each row requires unsigned integers `seq` and `ts_ns`. Missing sides are empty.
+Level `qty` must be a nonnegative whole number. Integer notation supports the
+full uint64 range. Whole lot counts below 2^53 may also be written as `10.0`.
+For invalid data the loader reports the file, physical line number, and invalid
+field or JSON parse error.
 
 ```json
-{"seq":1,"ts_ns":...,"symbol":"FCEU SI 20260615 PS","bids":[{"price":1.1722,"qty":20}],"asks":[...]}
+{"seq": 1, "ts_ns": 1000000000, "symbol": "FCEU SI 20260615 PS", "bids": [{"price": 1.1722, "qty": 20}], "asks": []}
 ```
 
 Convert from a Databento-style MBO zip / `.mbo.json`:
