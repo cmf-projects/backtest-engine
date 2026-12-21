@@ -24,7 +24,6 @@
 #include <fstream>
 #include <functional>
 #include <limits>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -131,18 +130,6 @@ std::shared_ptr<const FeatherBboTape::DirMeta> FeatherBboTape::LoadDir(const fs:
     return info;
 }
 
-std::shared_ptr<const FeatherBboTape::DirMeta> FeatherBboTape::CachedDir(const fs::path& dir) {
-    static std::mutex mu;
-    static std::unordered_map<std::string, std::shared_ptr<const FeatherBboTape::DirMeta>> cache;
-    const std::string key = dir.string();
-    std::lock_guard lock(mu);
-    const auto it = cache.find(key);
-    if (it != cache.end()) {
-        return it->second;
-    }
-    return cache.emplace(key, LoadDir(dir)).first->second;
-}
-
 void FeatherBboTape::CollectInto(const fs::path& dir, std::vector<ListedPart>& out) {
     const fs::path manifest_path = dir / "manifest.json";
     if (!fs::is_regular_file(manifest_path)) {
@@ -159,7 +146,7 @@ void FeatherBboTape::CollectInto(const fs::path& dir, std::vector<ListedPart>& o
         return;
     }
 
-    const std::shared_ptr<const DirMeta> meta = CachedDir(dir);
+    const std::shared_ptr<const DirMeta> meta = LoadDir(dir);
     for (const std::string& filename : meta->filenames) {
         out.push_back(ListedPart{.file = dir / filename, .meta = meta});
     }
@@ -416,8 +403,7 @@ FeatherBboTape::FeatherBboTape(std::string path, std::string symbol)
     if (parts_.empty()) {
         throw std::runtime_error("no feather parts (manifest.json) under: " + path_);
     }
-    const RowCursor start = FirstRow(path_, parts_, symbol_);
-    stream_ = std::make_unique<Stream>(parts_, symbol_, start);
+    stream_ = std::make_unique<Stream>(parts_);
     pending_.bids.reserve(1);
     pending_.asks.reserve(1);
     if (!ReadOneInto(pending_)) {
@@ -467,21 +453,7 @@ struct OpenPart {
     const arrow::UInt32Array* bid_sz[kCap]{};
     const arrow::UInt32Array* ask_sz[kCap]{};
 
-    static OpenPart& Get(const fs::path& path) {
-        static std::mutex mu;
-        static std::unordered_map<std::string, std::unique_ptr<OpenPart>> open;
-        std::lock_guard lock(mu);
-        const std::string key = path.string();
-        std::unique_ptr<OpenPart>& slot = open[key];
-        if (slot == nullptr) {
-            slot = std::make_unique<OpenPart>();
-            slot->Open(path);
-        }
-        return *slot;
-    }
-
-    void Open(const fs::path& path) {
-        file = path;
+    explicit OpenPart(const fs::path& path) : file(path) {
         input = Unwrap(arrow::io::ReadableFile::Open(path.string()), path);
         arrow::ipc::IpcReadOptions options;
         options.use_threads = false;
@@ -492,9 +464,9 @@ struct OpenPart {
         if (shown == batch_no && batch != nullptr) {
             return;
         }
+        shown = -1;
         batch.reset();
         batch = Unwrap(reader->ReadRecordBatch(batch_no), file);
-        shown = batch_no;
         ts = &Column<arrow::UInt64Type>(*batch, "ts_recv", file);
         ids = &Column<arrow::UInt32Type>(*batch, "instrument_id", file);
         depth = 0;
@@ -518,84 +490,12 @@ struct OpenPart {
         if (depth == 0) {
             throw std::runtime_error("arrow: " + file.string() + ": no bid_px_00 column");
         }
+        shown = batch_no;
     }
 };
 
-FeatherBboTape::RowCursor FeatherBboTape::FirstRow(const std::string& key,
-                                                      const std::vector<ListedPart>& parts,
-                                                      const std::string& symbol) {
-    struct Index {
-        std::unordered_map<std::string, RowCursor> at;
-    };
-    static std::mutex mu;
-    static std::unordered_map<std::string, Index> cache;
-    std::lock_guard lock(mu);
-    const auto existing = cache.find(key);
-    if (existing == cache.end()) {
-        Index built;
-        std::unordered_set<std::string> waiting;
-        for (const ListedPart& part : parts) {
-            if (part.meta == nullptr) {
-                continue;
-            }
-            for (const std::string& name : part.meta->symbols) {
-                waiting.insert(name);
-            }
-        }
-        for (std::size_t p = 0; p < parts.size() && !waiting.empty(); ++p) {
-            const ListedPart& part = parts[p];
-            if (part.meta == nullptr) {
-                continue;
-            }
-            OpenPart& file = OpenPart::Get(part.file);
-            if (file.reader->num_record_batches() <= 0) {
-                continue;
-            }
-            for (int b = 0; b < file.reader->num_record_batches() && !waiting.empty(); ++b) {
-                file.Show(b);
-                const std::int64_t rows = file.batch->num_rows();
-                for (std::int64_t r = 0; r < rows && !waiting.empty(); ++r) {
-                    const auto id = part.meta->id_to_symbol.find(file.ids->Value(r));
-                    if (id == part.meta->id_to_symbol.end()) {
-                        continue;
-                    }
-                    if (waiting.erase(id->second) == 0) {
-                        continue;
-                    }
-                    built.at.emplace(id->second, RowCursor{.part = p, .batch = b, .row = r, .found = true});
-                }
-            }
-        }
-        cache.emplace(key, std::move(built));
-    }
-    const auto at = cache.find(key)->second.at.find(symbol);
-    if (at == cache.find(key)->second.at.end()) {
-        return {};
-    }
-    return at->second;
-}
-
 struct FeatherBboTape::Stream {
-    explicit Stream(const std::vector<ListedPart>& parts, const std::string& symbol, RowCursor start)
-        : parts_(&parts),
-          all_(symbol.empty()),
-          part_(all_ || start.found ? start.part : parts.size()),
-          batch_(start.batch),
-          row_(start.row) {
-        if (all_) {
-            return;
-        }
-        for (const ListedPart& part : parts) {
-            if (part.meta == nullptr) {
-                continue;
-            }
-            for (const auto& [id, name] : part.meta->id_to_symbol) {
-                if (name == symbol) {
-                    ids_.insert(id);
-                }
-            }
-        }
-    }
+    explicit Stream(const std::vector<ListedPart>& parts) : parts_(parts) {}
 
     [[nodiscard]] bool Next(std::uint64_t& seq, const std::string& symbol, population::SnapshotEvent& out) {
 #if CMF_HOT_LOG
@@ -606,9 +506,9 @@ struct FeatherBboTape::Stream {
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - t0)
                             .count();
-        static std::uint64_t acc_ns = 0;
-        static std::uint64_t acc_n = 0;
-        static auto last = std::chrono::steady_clock::now();
+        thread_local std::uint64_t acc_ns = 0;
+        thread_local std::uint64_t acc_n = 0;
+        thread_local auto last = std::chrono::steady_clock::now();
         acc_ns += static_cast<std::uint64_t>(ns);
         ++acc_n;
         const auto now = std::chrono::steady_clock::now();
@@ -624,16 +524,20 @@ struct FeatherBboTape::Stream {
     }
 
     [[nodiscard]] bool NextBody(std::uint64_t& seq, const std::string& symbol, population::SnapshotEvent& out) {
-        while (part_ < parts_->size()) {
-            const ListedPart& part = (*parts_)[part_];
-            OpenPart& file = OpenPart::Get(part.file);
-            if (file.reader->num_record_batches() <= 0) {
-                ++part_;
-                batch_ = 0;
-                row_ = 0;
-                continue;
+        while (part_ < parts_.size()) {
+            const ListedPart& part = parts_[part_];
+            if (!open_) {
+                const auto& symbols = part.meta->symbols;
+                if (!symbol.empty() && !std::binary_search(symbols.begin(), symbols.end(), symbol)) {
+                    ++part_;
+                    continue;
+                }
+                // A failed open leaves the optional empty and the cursor on this part.
+                open_.emplace(part.file);
             }
+            OpenPart& file = *open_;
             if (batch_ >= file.reader->num_record_batches()) {
+                open_.reset();
                 ++part_;
                 batch_ = 0;
                 row_ = 0;
@@ -646,25 +550,14 @@ struct FeatherBboTape::Stream {
                 continue;
             }
             const std::uint32_t id = file.ids->Value(row_);
-            std::string row_symbol = symbol;
-            if (all_) {
-                if (part.meta == nullptr) {
-                    ++row_;
-                    continue;
-                }
-                const auto found = part.meta->id_to_symbol.find(id);
-                if (found == part.meta->id_to_symbol.end()) {
-                    ++row_;
-                    continue;
-                }
-                row_symbol = found->second;
-            } else if (!ids_.contains(id)) {
+            const auto found = part.meta->id_to_symbol.find(id);
+            if (found == part.meta->id_to_symbol.end() || (!symbol.empty() && found->second != symbol)) {
                 ++row_;
                 continue;
             }
             out.seq = ++seq;
             out.ts_ns = file.ts->Value(row_);
-            out.symbol = std::move(row_symbol);
+            out.symbol = found->second;
             out.bids.clear();
             out.asks.clear();
             const double scale = part.meta->price_scale;
@@ -690,9 +583,8 @@ struct FeatherBboTape::Stream {
         return false;
     }
 
-    const std::vector<ListedPart>* parts_ = nullptr;
-    bool all_ = false;
-    std::unordered_set<std::uint32_t> ids_;
+    const std::vector<ListedPart>& parts_;
+    std::optional<OpenPart> open_;
     std::size_t part_ = 0;
     int batch_ = 0;
     std::int64_t row_ = 0;
@@ -715,7 +607,7 @@ FeatherJournal::FeatherJournal(std::string path) : body_(std::make_unique<Body>(
     if (body_->parts.empty()) {
         throw std::runtime_error("no feather parts (manifest.json) under: " + path);
     }
-    body_->stream = std::make_unique<FeatherBboTape::Stream>(body_->parts, "", FeatherBboTape::RowCursor{});
+    body_->stream = std::make_unique<FeatherBboTape::Stream>(body_->parts);
 }
 
 FeatherJournal::~FeatherJournal() = default;
@@ -732,7 +624,7 @@ std::vector<std::string> ListFeatherSymbols(const std::string& path) {
     std::vector<std::string> symbols;
     std::unordered_set<std::string> seen;
     const auto take = [&](const fs::path& dir) {
-        const auto meta = FeatherBboTape::CachedDir(dir);
+        const auto meta = FeatherBboTape::LoadDir(dir);
         for (const std::string& symbol : meta->symbols) {
             if (seen.insert(symbol).second) {
                 symbols.push_back(symbol);
