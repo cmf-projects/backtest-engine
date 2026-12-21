@@ -123,12 +123,12 @@ public:
 
 private:
     struct ComponentSend {
-        // Unlagged file observation for this slot's resting orders, independent
-        // of the lagged, impact-adjusted levels sent to the client.
-        SnapshotEvent previous_match;
         bool has_sent = false;
         std::vector<Level> last_bids;
         std::vector<Level> last_asks;
+
+        // Unlagged observation for matching, independent of the client view.
+        SnapshotEvent previous_match;
     };
 
     // Parallel to slots_. send and impact are sized to components_.
