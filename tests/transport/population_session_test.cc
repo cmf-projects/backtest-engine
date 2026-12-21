@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -233,7 +234,7 @@ TEST(PopulationSession, BadStepNsIsFatal) {
     ExpectOpenRejected("pop-step", std::move(open), "step_ns");
 }
 
-static void CheckPopulationReplay(bool source_keyframes) {
+static void CheckPopulationReplay(bool source_keyframes, bool timestamps = false) {
     const std::string path = TempSockPath();
     auto listener = UdsListener::Bind(path);
     QueueRegistry registry;
@@ -268,7 +269,9 @@ static void CheckPopulationReplay(bool source_keyframes) {
             return;
         }
         UdsConn conn(raw);
-        const auto ack = RequestCreateQueues(conn, CreateQueues{.population_id = "pop-n"});
+        const auto ack = RequestCreateQueues(conn, CreateQueues{.population_id = "pop-n",
+                                                               .source_timestamps = timestamps});
+        EXPECT_EQ(ack.message, timestamps ? transport::kSourceTimestamps : transport::kSlotObservations);
         if (ack.status != AckStatus::Ok) {
             return;
         }
@@ -276,7 +279,9 @@ static void CheckPopulationReplay(bool source_keyframes) {
         SpscBus out(registry.FindOut(ack.out_queue));
         SpscBus in(registry.FindIn(ack.in_queue));
 
-        if (!in.TrySend(BusMsgType::Open, EncodeBusOpen(MakeTestOpen("pop-n", 1)))) {
+        auto open = MakeTestOpen("pop-n", 1);
+        open.slot_observations = timestamps;
+        if (!in.TrySend(BusMsgType::Open, EncodeBusOpen(open))) {
             return;
         }
 
@@ -303,6 +308,7 @@ static void CheckPopulationReplay(bool source_keyframes) {
         }
         EXPECT_EQ(tick.books[0].component_id, "SPOT");
         EXPECT_FALSE(tick.books[0].bids.empty());
+        EXPECT_EQ(tick.books[0].source_ts_ns, timestamps ? std::optional{100u} : std::nullopt);
 
         // Only the opt-in mode sends a book for an unchanged snapshot.
         ASSERT_TRUE(in.TrySend(BusMsgType::Advance, EncodeBusAdvance()));
@@ -331,6 +337,7 @@ static void CheckPopulationReplay(bool source_keyframes) {
             return;
         }
         ASSERT_EQ(tick.slots[0].n_books, 1u);
+        EXPECT_EQ(tick.slots[0].books[0].source_ts_ns, timestamps ? std::optional{200u} : std::nullopt);
         EXPECT_EQ(tick.slots[0].books[0].kind, source_keyframes
             ? transport::BusBookPatchKind::Keyframe : transport::BusBookPatchKind::Diff);
 
@@ -363,6 +370,11 @@ TEST(PopulationSession, OpenTickAdvanceEndWithPopulation) {
 
 TEST(PopulationSession, SourceKeyframesIncludeRepeatedSnapshotsOnWire) {
     CheckPopulationReplay(true);
+}
+
+TEST(PopulationSession, NegotiatesSourceTimesForSharedAndSlotBooks) {
+    CheckPopulationReplay(false, true);
+    CheckPopulationReplay(true, true);
 }
 
 TEST(PopulationSession, SubmitOrderThenAdvance) {

@@ -270,7 +270,7 @@ CreateServeResult ServeCreateQueuesOnce(
     if (!DecodeCreateQueues(frame.payload.data(), frame.payload.size(), req)) {
         return reply(MakeCreateReject("", ErrorCode::BadControlPayload, "bad create payload"));
     }
-    return reply(registry.Create(req.population_id));
+    return reply(registry.Create(req.population_id, req.source_timestamps));
 }
 
 CreateAck ServeCreateQueues(UdsConn& conn, QueueRegistry& registry) {

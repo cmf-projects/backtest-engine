@@ -516,22 +516,6 @@ bool Population::SeedSharedFirstTick() {
         return false;
     }
 
-    struct Sides {
-        std::vector<Level> bids;
-        std::vector<Level> asks;
-    };
-    auto capture = [&](std::size_t si, std::size_t ci, Sides& out) -> bool {
-        const Component& component = components_[ci];
-        const ImpactState& impact = slot_state_[si].impact[ci];
-        const auto* snap = EffectiveView(slots_[si], component, impact);
-        if (snap == nullptr) {
-            return false;
-        }
-        out.bids = snap->bids;
-        out.asks = snap->asks;
-        return true;
-    };
-
     std::vector<SharedBookView> shared;
     std::vector<std::size_t> shared_ci;
     for (std::size_t ci = 0; ci < components_.size(); ++ci) {
@@ -539,22 +523,23 @@ bool Population::SeedSharedFirstTick() {
         if (!component.present()) {
             continue;
         }
-        Sides seed;
-        if (!capture(0, ci, seed)) {
+        const auto* seed = EffectiveView(slots_[0], component, slot_state_[0].impact[ci]);
+        if (!seed) {
             return false;
         }
+        // EffectiveView can reuse view_scratch_ for the next slot.
+        SharedBookView book;
+        book.component_id = component.component_id();
+        book.source_ts_ns = seed->ts_ns;
+        book.bids = seed->bids;
+        book.asks = seed->asks;
         for (std::size_t si = 1; si < slots_.size(); ++si) {
-            Sides other;
-            if (!capture(si, ci, other) || !SameLevels(seed.bids, other.bids) ||
-                !SameLevels(seed.asks, other.asks)) {
+            const auto* other = EffectiveView(slots_[si], component, slot_state_[si].impact[ci]);
+            if (!other || book.source_ts_ns != other->ts_ns ||
+                !SameLevels(book.bids, other->bids) || !SameLevels(book.asks, other->asks)) {
                 return false;
             }
         }
-        SharedBookView book;
-        book.component_id = component.component_id();
-        book.kind = BookPatchKind::Keyframe;
-        book.bids = std::move(seed.bids);
-        book.asks = std::move(seed.asks);
         shared.push_back(std::move(book));
         shared_ci.push_back(ci);
     }
@@ -565,8 +550,7 @@ bool Population::SeedSharedFirstTick() {
             ComponentSend& send = slot_state_[si].send[ci];
             send.last_bids = shared[i].bids;
             send.last_asks = shared[i].asks;
-            // Equal effective books can have different source timestamps across lags.
-            send.last_source_ts_ns = ViewSnap(slots_[si], components_[ci])->ts_ns;
+            send.last_source_ts_ns = shared[i].source_ts_ns;
         }
     }
     tick_scratch_.books = std::move(shared);
@@ -646,6 +630,7 @@ const TickView& Population::MakeTick() {
             }
             SlotBookUpdateView& patch = take_patch();
             patch.component_id = component.component_id();
+            patch.source_ts_ns = view->ts_ns;
             patch.kind = keyframe ? BookPatchKind::Keyframe : BookPatchKind::Diff;
             patch.bids = keyframe ? view->bids : diff_scratch_.bids;
             patch.asks = keyframe ? view->asks : diff_scratch_.asks;
@@ -657,6 +642,7 @@ const TickView& Population::MakeTick() {
         for (std::size_t i = book_n; i < slot_tick.books.size(); ++i) {
             SlotBookUpdateView& stale = slot_tick.books[i];
             stale.component_id.clear();
+            stale.source_ts_ns = 0;
             stale.bids.clear();
             stale.asks.clear();
         }
