@@ -44,10 +44,13 @@ public:
 private:
     friend class Population;
 
+    void SetSnapshot(const SnapshotEvent& snap);
+
     std::string component_id_;
     std::size_t index_ = 0;
     double tick_size_ = 0.0;
     std::optional<SnapshotEvent> current_;
+    SnapshotEvent previous_match_;
     TapeWindow window_;
     bool updated_since_match_ = false;
 };

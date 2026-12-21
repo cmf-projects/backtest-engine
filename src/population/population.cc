@@ -20,6 +20,36 @@ namespace population {
 
 namespace {
 
+// Several source prices may round to one tradable price. Normalize once for
+// every consumer (passive deltas, aggressive matching, impact and book views).
+void CombineLevelsByTick(std::vector<Level>& levels, double tick_size, bool descending) {
+    if (levels.size() < 2) {
+        return;
+    }
+    std::size_t last = 0;
+    auto previous = PriceToTicks(levels.front().price, tick_size);
+    for (std::size_t i = 1; i < levels.size(); ++i) {
+        const auto price = PriceToTicks(levels[i].price, tick_size);
+        if (price == previous) {
+            if (levels[i].qty > std::numeric_limits<std::uint64_t>::max() - levels[last].qty) {
+                throw std::overflow_error("population: quantity overflow at a single price tick");
+            }
+            levels[last].qty += levels[i].qty;
+            levels[last].price = TicksToPrice(price, tick_size);
+            continue;
+        }
+        if (descending ? price > previous : price < previous) {
+            throw std::invalid_argument("population: levels must be sorted best first");
+        }
+        ++last;
+        if (last != i) {
+            levels[last] = levels[i];
+        }
+        previous = price;
+    }
+    levels.resize(last + 1);
+}
+
 std::vector<ComponentSpec> MakeSingleSpec(std::string component_id, double tick_size,
                                           TapePtr tape) {
     std::vector<ComponentSpec> specs;
@@ -50,6 +80,24 @@ const SnapshotEvent& Component::current() const {
         throw std::logic_error("population: Component has no current snapshot");
     }
     return *current_;
+}
+
+void Component::SetSnapshot(const SnapshotEvent& snap) {
+    if (!current_) {
+        current_.emplace();
+    } else if (!updated_since_match_) {
+        // Keep the previous observation across all rows folded into one grid tick.
+        // Swap the level buffers so later updates reuse their capacity.
+        previous_match_.bids.swap(current_->bids);
+        previous_match_.asks.swap(current_->asks);
+    }
+    AssignSnapshot(*current_, snap);
+    CombineLevelsByTick(current_->bids, tick_size_, true);
+    CombineLevelsByTick(current_->asks, tick_size_, false);
+    updated_since_match_ = true;
+    if (window_.empty() || snap.ts_ns > window_.head_ts_ns()) {
+        window_.Append(*current_);
+    }
 }
 
 Population::Population(std::vector<ComponentSpec> components, std::vector<SlotConfig> slots)
@@ -176,14 +224,7 @@ bool Population::Observe(const std::string& component_id, double tick_size, cons
             slot_state_[si].impact.emplace_back(slots_[si].impact_lambda);
         }
     }
-    if (!component->current_.has_value()) {
-        component->current_.emplace();
-    }
-    AssignSnapshot(*component->current_, snap);
-    component->updated_since_match_ = true;
-    if (component->window_.empty() || snap.ts_ns > component->window_.head_ts_ns()) {
-        component->window_.Append(*component->current_);
-    }
+    component->SetSnapshot(snap);
     return born;
 }
 
@@ -341,14 +382,7 @@ void Population::ApplyMergedStep(const MergedStep& step) {
         if (snap.snap == nullptr) {
             throw std::logic_error("population: null ComponentSnap::snap");
         }
-        if (!component->current_.has_value()) {
-            component->current_.emplace();
-            component->current_->bids.reserve(kMaxLevelsPerSide);
-            component->current_->asks.reserve(kMaxLevelsPerSide);
-        }
-        AssignSnapshot(*component->current_, *snap.snap);
-        component->updated_since_match_ = true;
-        component->window_.Append(*component->current_);
+        component->SetSnapshot(*snap.snap);
     }
 }
 
@@ -433,7 +467,9 @@ void Population::MatchDueIfNeeded() {
             impact.ApplyTo(match_bids_scratch_, match_asks_scratch_, component.tick_size());
             state.orders.MatchDue(pop, match_bids_scratch_, match_asks_scratch_,
                                   component.tick_size(), &impact, component.component_id(),
-                                  state.pending, component.updated_since_match_);
+                                  state.pending, component.updated_since_match_,
+                                  component.previous_match_, component.current(),
+                                  slots_[si].passive_fill);
         }
     }
 

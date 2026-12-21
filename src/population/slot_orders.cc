@@ -89,7 +89,10 @@ std::optional<std::uint64_t> SlotOrders::NextArrivalAfter(std::uint64_t now_ns) 
 void SlotOrders::MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids,
                           std::vector<Level>& asks, double tick_size, ImpactState* impact,
                           const std::string& component_id, std::vector<Trade>& trades,
-                          bool match_resting) {
+                          bool match_resting, const SnapshotEvent& previous,
+                          const SnapshotEvent& current, PassiveFillModel model) {
+    bool bids_ready = false;
+    bool asks_ready = false;
     for (WorkingOrder& working : orders_) {
         if (working.leaves == 0 || working.component_id != component_id) {
             continue;
@@ -130,9 +133,20 @@ void SlotOrders::MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids,
         }
 
         const bool passive = working.rested;
+        std::vector<Level>* budget = nullptr;
+        if (passive && model == PassiveFillModel::VisibleIncrease) {
+            const bool buy = working.side == Side::Buy;
+            budget = buy ? &passive_asks_ : &passive_bids_;
+            bool& ready = buy ? asks_ready : bids_ready;
+            if (!ready) {
+                VisibleIncreases(buy ? previous.asks : previous.bids,
+                                 buy ? current.asks : current.bids, !buy, tick_size, *budget);
+                ready = true;
+            }
+        }
         const std::size_t trades_before = trades.size();
-        MatchOne(working, opposite, tick_size, trades, passive);
-        // A resting fill does not take file liquidity. The new book is what remains.
+        MatchOne(working, opposite, tick_size, trades, budget);
+        // Passive fills consume this event's budget, not future file liquidity.
         if (impact != nullptr && !passive) {
             for (std::size_t i = trades_before; i < trades.size(); ++i) {
                 if (trades[i].exec_type != ExecType::Fill) {
