@@ -5,6 +5,7 @@
 #include "population/types.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace population {
@@ -27,13 +28,18 @@ public:
     [[nodiscard]] OrderResult NoteCancel(std::uint64_t client_order_id, std::uint32_t stamp);
     void ClearCancelStamps() noexcept;
 
+    [[nodiscard]] std::optional<std::uint64_t> NextArrivalAfter(std::uint64_t now_ns) const;
+
+    void CancelComponent(const std::string& component_id, std::vector<Trade>& trades);
+
     // Match orders with effective_ts <= pop_ts_ns against mutable level copies
     // (already effective if caller applied impact). Does not mutate FileBook.
     // Only orders with matching `component_id` are considered.
     // Appends fills/cancels into `trades`. Fills update `impact` when non-null.
+    // Without a new component snapshot, only arrivals/cancels are processed.
     void MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids, std::vector<Level>& asks,
                   double tick_size, ImpactState* impact, const std::string& component_id,
-                  std::vector<Trade>& trades);
+                  std::vector<Trade>& trades, bool match_resting);
 
     [[nodiscard]] std::size_t LiveCount() const;
     [[nodiscard]] const std::vector<WorkingOrder>& orders() const noexcept { return orders_; }

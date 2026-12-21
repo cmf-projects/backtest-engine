@@ -102,7 +102,6 @@ private:
     population::OrderBatch domain_batch_;   // reused by ToOrderBatchInto
     TickSizeByComponent tick_sizes_;        // from Open.components; wire price grid
     std::vector<JournalHead> journals_;
-    std::int64_t step_ns_ = -1;
 };
 
 }  // namespace transport

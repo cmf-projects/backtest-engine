@@ -20,8 +20,8 @@
 
 namespace population {
 
-// A hole longer than this is a closed session (night, weekend), not a quiet
-// stretch of the bar grid. One Advance lands on the next quote. One hour.
+// A hole longer than this skips empty observation-grid ticks. Order/cancel
+// arrivals still run against the last known book. This is not a session calendar.
 inline constexpr std::uint64_t kSessionGapNs = 3'600'000'000'000ULL;
 
 // One Open.components[] row + its tape.
@@ -76,10 +76,18 @@ public:
 
     [[nodiscard]] bool Advance();
 
-    // -1: each Advance jumps to the next dataset timestamp.
-    // > 0: each Advance moves pop_ts by this many nanoseconds. Dataset snaps
-    // are applied when pop_ts reaches them; between snaps the book is kept.
-    // A hole longer than kSessionGapNs jumps to the next quote instead.
+    // Shared scheduler for Tape and externally supplied journal snapshots.
+    // Includes in-flight order/cancel arrivals, even after market EOF.
+    [[nodiscard]] std::optional<std::uint64_t> NextAdvanceTs(
+        std::optional<std::uint64_t> market_ts);
+    // An arrival can consume the final row before every slot observes it.
+    [[nodiscard]] bool HasPendingCommonTick() const { return next_common_ts_.has_value(); }
+    [[nodiscard]] bool TapeExhausted() const { return merge_ && !merge_->PeekTs(); }
+
+    // -1: market events and order/cancel arrivals.
+    // > 0: fixed observation grid plus exact order/cancel arrivals. Arrivals
+    // do not shift the grid. Snaps through each tick are applied before matching.
+    // A hole longer than kSessionGapNs skips empty grid ticks, not arrivals.
     void SetStepNs(std::int64_t step_ns);
 
     // No tapes. The session feeds snaps as rows arrive and drops them after expiry.
@@ -118,6 +126,9 @@ private:
         bool has_sent = false;
         std::vector<Level> last_bids;
         std::vector<Level> last_asks;
+
+        // Unlagged observation for matching, independent of the client view.
+        std::optional<std::uint64_t> last_match_ts_ns;
     };
 
     // Parallel to slots_. send and impact are sized to components_.
@@ -125,6 +136,8 @@ private:
         std::vector<ComponentSend> send;
         std::vector<ImpactState> impact;
         SlotOrders orders;
+        std::optional<std::uint64_t> next_arrival;
+        bool observe = true;
         std::vector<Trade> pending;
     };
 
@@ -175,8 +188,12 @@ private:
     // Bumped once per Submit that carries cancels. Distinguishes a repeat cancel
     // inside that batch from a cancel in a later batch.
     std::uint32_t cancel_stamp_ = 0;
-    // -1 follows dataset timestamps. A positive value is a fixed pop_ts step.
+    // -1 follows dataset timestamps. A positive value is an observation grid.
     std::int64_t step_ns_ = -1;
+    // Preserve the next common observation across intervening slot arrivals,
+    // even if they consume the last input row or shorten a session gap.
+    std::optional<std::uint64_t> next_common_ts_;
+    std::optional<std::uint64_t> planned_ts_;
     OrderBatchResult submit_result_;
 };
 

@@ -14,6 +14,9 @@
 
 namespace transport {
 
+// Successful OrdersAck after the final common market observation.
+inline constexpr char kMarketEof[] = "market_eof=true";
+
 using TickSizeByComponent = std::unordered_map<std::string, double>;
 
 [[nodiscard]] bool ParseDecimal(const std::string& text, double& out);

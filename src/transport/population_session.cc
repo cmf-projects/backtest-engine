@@ -9,6 +9,7 @@
 #include "transport/bus_population_map.hpp"
 #include "transport/log.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -237,7 +238,6 @@ PopulationSession::Step PopulationSession::OnOpen(const std::vector<std::uint8_t
         if (open.step_ns == 0 || open.step_ns < -1) {
             throw std::runtime_error("bad step_ns");
         }
-        step_ns_ = open.step_ns;
         if (specs.empty()) {
             std::uint64_t start = 0;
             bool any = false;
@@ -310,7 +310,15 @@ PopulationSession::Step PopulationSession::OnOrders(const std::vector<std::uint8
     LOG_TRACE("submit ok orders={} cancels={}", order_batch_buf_.orders.size(),
               order_batch_buf_.cancels.size());
 #endif
-    EncodeBusOrdersAckInto(MakeOrdersAckOk(), encode_buf_);
+    auto ack = MakeOrdersAckOk();
+    const bool input_exhausted = journals_.empty()
+        ? pop_->TapeExhausted()
+        : std::none_of(journals_.begin(), journals_.end(),
+                       [](const JournalHead& head) { return head.ok; });
+    if (input_exhausted && !pop_->HasPendingCommonTick()) {
+        ack.message = kMarketEof;
+    }
+    EncodeBusOrdersAckInto(ack, encode_buf_);
     if (!SendOut(BusMsgType::OrdersAck, encode_buf_)) {
         return FinishFatal(ErrorCode::Internal, "OrdersAck send failed", false);
     }
@@ -374,23 +382,12 @@ bool PopulationSession::AdvanceJournals() {
             pending = head.event.ts_ns;
         }
     }
-    if (!pending.has_value()) {
+    const auto next = pop_->NextAdvanceTs(pending);
+    if (!next) {
         return false;
     }
-    const std::uint64_t pop = pop_->clock().pop_ts_ns();
-    std::uint64_t next = 0;
-    if (*pending > pop && (*pending - pop) > population::kSessionGapNs) {
-        next = *pending;
-    } else if (step_ns_ == -1) {
-        next = *pending;
-    } else {
-        next = pop + static_cast<std::uint64_t>(step_ns_);
-    }
-    if (next <= pop) {
-        return false;
-    }
-    DrainJournals(next);
-    pop_->AdvanceTo(next);
+    DrainJournals(*next);
+    pop_->AdvanceTo(*next);
     return true;
 }
 

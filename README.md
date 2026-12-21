@@ -74,7 +74,7 @@ POPULATION_DATASET=testdata/population/noise make population-client
 POPULATION_DATASET=testdata/population/noise CLIENT_POPS=3 make population-client
 ```
 
-Client summary prints fill sim-delay (`fill_pop_ts - submit_pop_ts`); with `delta_ns=1` and 1 ms tape step that is typically one event step.
+Client summary prints fill sim-delay (`fill_pop_ts - submit_pop_ts`). Orders and cancels arrive exactly after `delta_ns`, including between tape rows and fixed-grid ticks; a marketable order can fill then against the last known book. See [execution scheduling](docs/POPULATION_TZ.md#54-цикл-одного-тика-логический--канон).
 
 **Shutdown:** `SIGINT` / `SIGTERM` (Ctrl+C) stops Accept/Create, finishes live populations with
 `SessionEnded{fatal, "venue shutdown"}`, joins session threads, unlinks the UDS, exits 0.
