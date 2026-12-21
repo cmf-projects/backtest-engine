@@ -96,7 +96,13 @@ TOML configs for entrypoints live under `options/`:
 
 | File | Who | Main knobs |
 | --- | --- | --- |
-| `options/population_venue.toml` | `population_venue` | `uds_path`, `drain_timeout_ms` |
+| `options/population_venue.toml` | `population_venue` | `uds_path`, `drain_timeout_ms`, `source_snapshot_keyframes` |
+
+Set `source_snapshot_keyframes = true` to count newly visible snapshots,
+including repeated quotes. Count shared and per-slot keyframes for the target
+component before client-side deduplication. Impact-only changes use diffs.
+This setting applies to every session on the venue and defaults to `false`.
+See [snapshot counting and aggregation limits](docs/POPULATION_TZ.md#подсчёт-наблюдений-рынка).
 
 ## Dataset
 

@@ -88,6 +88,9 @@ public:
     // A hole longer than kSessionGapNs skips empty grid ticks, not arrivals.
     void SetStepNs(std::int64_t step_ns);
 
+    // Emit a keyframe for each newly visible source timestamp, including repeats.
+    void SetSourceSnapshotKeyframes(bool enabled) { source_snapshot_keyframes_ = enabled; }
+
     // No tapes. The session feeds snaps as rows arrive and drops them after expiry.
     explicit Population(std::vector<SlotConfig> slots);
     void StartAt(std::uint64_t ts_ns);
@@ -121,7 +124,8 @@ public:
 
 private:
     struct ComponentSend {
-        bool has_sent = false;
+        // Tape timestamps are non-zero. Zero means the slot has not seen this book yet.
+        std::uint64_t last_source_ts_ns = 0;
         std::vector<Level> last_bids;
         std::vector<Level> last_asks;
     };
@@ -144,10 +148,10 @@ private:
     // nullptr while t - md_lag is before the first snapshot. No warm-up clamp.
     [[nodiscard]] const SnapshotEvent* ViewSnap(const SlotConfig& cfg,
                                                 const Component& component) const;
-    // False when ViewSnap is empty. Otherwise writes the lagged file book minus
-    // this slot's current eaten.
-    [[nodiscard]] bool EffectiveViewInto(const SlotConfig& cfg, const Component& component,
-                                         const ImpactState& impact, SnapshotEvent& out) const;
+    // Returns the lagged snapshot, using view_scratch_ when impact is enabled.
+    [[nodiscard]] const SnapshotEvent* EffectiveView(const SlotConfig& cfg,
+                                                    const Component& component,
+                                                    const ImpactState& impact);
     void ApplyMergedStep(const MergedStep& step);
     void TrimWindowForLags();
     void MatchDueIfNeeded();
@@ -183,6 +187,7 @@ private:
     std::uint32_t cancel_stamp_ = 0;
     // -1 follows dataset timestamps. A positive value is an observation grid.
     std::int64_t step_ns_ = -1;
+    bool source_snapshot_keyframes_ = false;
     std::uint64_t grid_origin_ts_ns_ = 0;
     OrderBatchResult submit_result_;
 };

@@ -142,6 +142,12 @@ PopulationSession::Step PopulationSession::SendTickFromPopulation() {
 #if CMF_HOT_LOG
     const auto t2 = std::chrono::steady_clock::now();
 #endif
+    if (encode_buf_.size() > kMaxLogicalBusBytes) {
+        return FinishFatal(ErrorCode::Internal,
+                           "Tick size " + std::to_string(encode_buf_.size()) +
+                               " bytes exceeds bus limit " + std::to_string(kMaxLogicalBusBytes) +
+                               " bytes", false);
+    }
     if (!SendOut(BusMsgType::Tick, encode_buf_)) {
         return FinishFatal(ErrorCode::DrainTimeout, "ring full before drain_timeout", false);
     }
@@ -262,9 +268,10 @@ PopulationSession::Step PopulationSession::OnOpen(const std::vector<std::uint8_t
         pop_->SetStepNs(open.step_ns);
         pop_->Start();
         }
-        LOG_INFO("population started pop_ts={} components={} step_ns={} delta_ns={}",
+        pop_->SetSourceSnapshotKeyframes(cfg_.source_snapshot_keyframes);
+        LOG_INFO("population started pop_ts={} components={} step_ns={} delta_ns={} source_snapshot_keyframes={}",
                  pop_->clock().pop_ts_ns(), open.components.size(), open.step_ns,
-                 open.slots.empty() ? 0 : open.slots.front().delta_ns);
+                 open.slots.empty() ? 0 : open.slots.front().delta_ns, cfg_.source_snapshot_keyframes);
     } catch (const std::exception& ex) {
         LOG_ERROR("open failed: {}", ex.what());
         const std::string msg = ex.what();
