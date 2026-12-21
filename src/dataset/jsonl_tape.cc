@@ -3,11 +3,12 @@
 #include "population/snapshot_assign.hpp"
 #include "population/types.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <charconv>
-#include <cstdio>
-#include <cstdlib>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace dataset {
@@ -17,123 +18,223 @@ using population::kMaxLevelsPerSide;
 using population::Level;
 using population::SnapshotEvent;
 
-[[nodiscard]] std::optional<std::size_t> FindKeyColon(std::string_view line,
-                                                      std::string_view key) {
-    char pattern[96];
-    const int n = std::snprintf(pattern, sizeof(pattern), "\"%.*s\":",
-                                static_cast<int>(key.size()), key.data());
-    if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(pattern)) {
-        return std::nullopt;
+using Json = nlohmann::json;
+
+void SkipSpace(std::string_view& row) {
+    while (!row.empty() && (row.front() == ' ' || row.front() == '\t' || row.front() == '\r')) {
+        row.remove_prefix(1);
     }
-    const auto pos = line.find(std::string_view(pattern, static_cast<std::size_t>(n)));
-    if (pos == std::string_view::npos) {
-        return std::nullopt;
-    }
-    return pos + static_cast<std::size_t>(n);
 }
 
-[[nodiscard]] std::optional<std::string_view> JsonStringField(std::string_view line,
-                                                              std::string_view key) {
-    char pattern[96];
-    const int n = std::snprintf(pattern, sizeof(pattern), "\"%.*s\":\"",
-                                static_cast<int>(key.size()), key.data());
-    if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(pattern)) {
-        return std::nullopt;
+// Common layout emitted by mbo_to_snapshots.py and gen_noise_tapes.py. Read it
+// directly into the reusable buffers. Any other layout falls back to JSON below.
+bool Take(std::string_view& row, std::string_view token) {
+    SkipSpace(row);
+    if (!row.starts_with(token)) {
+        return false;
     }
-    const auto pos = line.find(std::string_view(pattern, static_cast<std::size_t>(n)));
-    if (pos == std::string_view::npos) {
-        return std::nullopt;
-    }
-    const auto start = pos + static_cast<std::size_t>(n);
-    const auto end = line.find('"', start);
-    if (end == std::string_view::npos) {
-        return std::nullopt;
-    }
-    return line.substr(start, end - start);
+    row.remove_prefix(token.size());
+    return true;
 }
 
-[[nodiscard]] std::optional<std::uint64_t> JsonU64Field(std::string_view line,
-                                                        std::string_view key) {
-    const auto start = FindKeyColon(line, key);
-    if (!start) {
-        return std::nullopt;
-    }
-    std::uint64_t value = 0;
-    const auto* begin = line.data() + *start;
-    const auto* end = line.data() + line.size();
-    const auto [ptr, ec] = std::from_chars(begin, end, value);
-    if (ec != std::errc{} || ptr == begin) {
-        return std::nullopt;
-    }
-    return value;
+bool TakeKey(std::string_view& row, std::string_view key) {
+    return Take(row, key) && Take(row, ":");
 }
 
-void JsonLevelsInto(std::string_view line, std::string_view key, std::vector<Level>& levels) {
+template <typename T>
+bool TakeNumber(std::string_view& row, T& value) {
+    SkipSpace(row);
+    auto digits = row;
+    if (digits.starts_with('-')) {
+        digits.remove_prefix(1);
+    }
+    if (digits.empty() || digits.front() < '0' || digits.front() > '9' ||
+        (digits.front() == '0' && digits.size() > 1 && digits[1] >= '0' && digits[1] <= '9')) {
+        return false;
+    }
+    const char* end = row.data() + row.size();
+    // Exponents are uncommon in the generated data. Leave them to the full
+    // parser, which also rejects incomplete fractions such as 1.e3.
+    std::from_chars_result parsed;
+    if constexpr (std::is_floating_point_v<T>) {
+        parsed = std::from_chars(row.data(), end, value, std::chars_format::fixed);
+    } else {
+        parsed = std::from_chars(row.data(), end, value);
+    }
+    if (parsed.ec != std::errc{} || parsed.ptr[-1] == '.') {
+        return false;
+    }
+    row.remove_prefix(parsed.ptr - row.data());
+    return true;
+}
+
+bool TakeSymbol(std::string_view& row, std::string& symbol) {
+    if (!Take(row, "\"")) {
+        return false;
+    }
+    for (std::size_t i = 0; i < row.size(); ++i) {
+        if (row[i] == '"') {
+            symbol.assign(row.substr(0, i));
+            row.remove_prefix(i + 1);
+            return true;
+        }
+        const auto byte = static_cast<unsigned char>(row[i]);
+        if (byte == '\\' || byte < 0x20 || byte >= 0x80) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool TakeLevels(std::string_view& row, std::vector<Level>& levels) {
     levels.clear();
-    if (levels.capacity() < kMaxLevelsPerSide) {
-        levels.reserve(kMaxLevelsPerSide);
+    if (!Take(row, "[")) {
+        return false;
     }
-    char pattern[96];
-    const int n = std::snprintf(pattern, sizeof(pattern), "\"%.*s\":[",
-                                static_cast<int>(key.size()), key.data());
-    if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(pattern)) {
-        return;
+    if (Take(row, "]")) {
+        return true;
     }
-    const auto pos = line.find(std::string_view(pattern, static_cast<std::size_t>(n)));
-    if (pos == std::string_view::npos) {
-        return;
-    }
-    auto i = pos + static_cast<std::size_t>(n);
-    while (i < line.size() && line[i] != ']') {
-        while (i < line.size() && (line[i] == ' ' || line[i] == ',')) {
-            ++i;
-        }
-        if (i < line.size() && line[i] == ']') {
-            break;
-        }
-        if (i >= line.size() || line[i] != '{') {
-            break;
-        }
-        const auto obj_end = line.find('}', i);
-        if (obj_end == std::string_view::npos) {
-            break;
-        }
-        const auto obj = line.substr(i, obj_end - i + 1);
-
-        const auto px_pos = obj.find("\"price\":");
-        const auto qty_pos = obj.find("\"qty\":");
-        if (px_pos == std::string_view::npos || qty_pos == std::string_view::npos) {
-            break;
-        }
+    do {
         Level level;
-        level.price = std::strtod(obj.data() + px_pos + 8, nullptr);
-        level.qty = static_cast<std::uint64_t>(std::strtoull(obj.data() + qty_pos + 6, nullptr, 10));
-        levels.push_back(level);
-        if (levels.size() >= kMaxLevelsPerSide) {
+        if (!Take(row, "{") || !TakeKey(row, "\"price\"") || !TakeNumber(row, level.price) ||
+            !Take(row, ",") || !TakeKey(row, "\"qty\"") || !TakeNumber(row, level.qty) ||
+            !Take(row, "}")) {
+            return false;
+        }
+        if (levels.size() < kMaxLevelsPerSide) {
+            levels.push_back(level);
+        }
+    } while (Take(row, ","));
+    return Take(row, "]");
+}
+
+bool TakeSnapshot(std::string_view row, SnapshotEvent& event) {
+    if (!Take(row, "{") || !TakeKey(row, "\"seq\"") || !TakeNumber(row, event.seq) ||
+        !Take(row, ",") || !TakeKey(row, "\"ts_ns\"") || !TakeNumber(row, event.ts_ns) ||
+        !Take(row, ",") || !TakeKey(row, "\"symbol\"") || !TakeSymbol(row, event.symbol) ||
+        !Take(row, ",") || !TakeKey(row, "\"bids\"") || !TakeLevels(row, event.bids) ||
+        !Take(row, ",") || !TakeKey(row, "\"asks\"") || !TakeLevels(row, event.asks) ||
+        !Take(row, "}")) {
+        return false;
+    }
+    SkipSpace(row);
+    return row.empty();
+}
+
+std::uint64_t UnsignedField(const Json& object, const char* field) {
+    const auto it = object.find(field);
+    if (it == object.end()) {
+        throw std::runtime_error(std::string(field) + " is missing");
+    }
+    if (!it->is_number_unsigned()) {
+        throw std::runtime_error(std::string(field) + " must be an unsigned integer");
+    }
+    return it->get<std::uint64_t>();
+}
+
+// The JSON lexer already checked the syntax. A decimal denotes a whole
+// number if its exponent shifts every nonzero digit to the left of the point.
+bool IsWholeDecimal(std::string_view token) {
+    const auto e = token.find_first_of("eE");
+    const auto mantissa = token.substr(0, e);
+    if (mantissa.find_first_of("123456789") == std::string_view::npos) {
+        return true;
+    }
+    std::int64_t exponent = 0;
+    if (e != std::string_view::npos) {
+        auto power = token.substr(e + 1);
+        if (power.starts_with('+')) {
+            power.remove_prefix(1);
+        }
+        if (std::from_chars(power.data(), power.data() + power.size(), exponent).ec != std::errc{}) {
+            return false;
+        }
+    }
+    // The SAX lexer substitutes the current locale's decimal separator.
+    const auto dot = mantissa.find_first_not_of("-0123456789");
+    const std::int64_t fractional = dot == std::string_view::npos ? 0 : mantissa.size() - dot - 1;
+    std::int64_t trailing_zeros = 0;
+    for (auto it = mantissa.rbegin(); it != mantissa.rend(); ++it) {
+        if (*it == '0') {
+            ++trailing_zeros;
+        } else if (*it >= '1' && *it <= '9') {
             break;
         }
-        i = obj_end + 1;
+    }
+    return exponent >= fractional - trailing_zeros;
+}
+
+// Keep the usual DOM and field diagnostics, but use the SAX token while the
+// original decimal is still available. A rounded double alone loses fractions.
+class SnapshotParser : public nlohmann::detail::json_sax_dom_parser<Json> {
+    using Dom = nlohmann::detail::json_sax_dom_parser<Json>;
+
+public:
+    using Dom::Dom;
+
+    bool key(std::string& name) {
+        quantity_ = name == "qty";
+        return Dom::key(name);
+    }
+
+    bool number_float(double value, const std::string& token) {
+        if (quantity_ && value >= 0 && value < 0x1p53 && IsWholeDecimal(token)) {
+            return Dom::number_unsigned(static_cast<std::uint64_t>(value));
+        }
+        return Dom::number_float(value, token);
+    }
+
+private:
+    bool quantity_ = false;
+};
+
+void ReadLevels(const Json& object, const char* side, std::vector<Level>& levels) {
+    levels.clear();
+    const auto array = object.find(side);
+    if (array == object.end()) {
+        return;
+    }
+    if (!array->is_array()) {
+        throw std::runtime_error(std::string(side) + " must be an array");
+    }
+    for (const auto& entry : *array) {
+        if (levels.size() == kMaxLevelsPerSide) {
+            break;
+        }
+        try {
+            const auto price = entry.find("price");
+            if (price == entry.end() || !price->is_number()) {
+                throw std::runtime_error("price must be a number");
+            }
+            levels.push_back({price->get<double>(), UnsignedField(entry, "qty")});
+        } catch (const std::runtime_error& e) {
+            throw std::runtime_error(std::string(side) + "[" + std::to_string(levels.size()) +
+                                     "]." + e.what());
+        }
     }
 }
 
 void ParseSnapshotLineInto(std::string_view line, SnapshotEvent& event) {
-    if (const auto seq = JsonU64Field(line, "seq")) {
-        event.seq = *seq;
-    } else {
-        throw std::runtime_error("jsonl: missing seq");
+    if (TakeSnapshot(line, event)) {
+        return;
     }
-    if (const auto ts = JsonU64Field(line, "ts_ns")) {
-        event.ts_ns = *ts;
-    } else {
-        throw std::runtime_error("jsonl: missing ts_ns");
+    Json object;
+    SnapshotParser parser(object);
+    Json::sax_parse(line, &parser);
+    if (!object.is_object()) {
+        throw std::runtime_error("expected a snapshot object");
     }
-    if (const auto symbol = JsonStringField(line, "symbol")) {
-        event.symbol.assign(*symbol);
-    } else {
-        event.symbol.clear();
+    event.seq = UnsignedField(object, "seq");
+    event.ts_ns = UnsignedField(object, "ts_ns");
+    event.symbol.clear();
+    if (const auto symbol = object.find("symbol"); symbol != object.end()) {
+        if (!symbol->is_string()) {
+            throw std::runtime_error("symbol must be a string");
+        }
+        event.symbol.assign(symbol->get_ref<const std::string&>());
     }
-    JsonLevelsInto(line, "bids", event.bids);
-    JsonLevelsInto(line, "asks", event.asks);
+    ReadLevels(object, "bids", event.bids);
+    ReadLevels(object, "asks", event.asks);
 }
 
 }  // namespace
@@ -194,10 +295,18 @@ std::optional<SnapshotEvent> JsonlTape::Next() {
 
 bool JsonlTape::ReadOneInto(SnapshotEvent& out) {
     while (std::getline(file_, line_)) {
-        if (line_.empty()) {
+        ++line_number_;
+        std::string_view row = line_;
+        SkipSpace(row);
+        if (row.empty()) {
             continue;
         }
-        ParseSnapshotLineInto(line_, parse_event_);
+        try {
+            ParseSnapshotLineInto(row, parse_event_);
+        } catch (const std::exception& e) {
+            throw std::runtime_error("jsonl: " + path_ + " line " + std::to_string(line_number_) +
+                                     ": " + e.what());
+        }
         if (!only_symbol_.empty() && !parse_event_.symbol.empty() &&
             parse_event_.symbol != only_symbol_) {
             continue;
