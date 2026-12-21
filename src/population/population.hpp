@@ -121,10 +121,12 @@ public:
 
 private:
     struct ComponentSend {
-        std::optional<std::uint64_t> last_match_ts_ns;
         bool has_sent = false;
         std::vector<Level> last_bids;
         std::vector<Level> last_asks;
+
+        // Unlagged observation for matching, independent of the client view.
+        std::optional<std::uint64_t> last_match_ts_ns;
     };
 
     // Parallel to slots_. send and impact are sized to components_.
