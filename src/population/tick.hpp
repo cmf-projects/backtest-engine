@@ -16,6 +16,8 @@ namespace population {
 //   when every slot still sees that same snap.
 // - Later ticks: per-slot Diff of the slot's own view against the book it
 //   was seeded with. A side longer than 64 rows is a per-slot Keyframe.
+// - With source_snapshot_keyframes, every newly visible source snapshot
+//   produces a Keyframe. Only changes to the same source view use Diff.
 
 enum class BookPatchKind {
     Keyframe,
@@ -43,6 +45,7 @@ struct SlotTickView {
     std::uint32_t n_books = 0;
     std::vector<SlotBookUpdateView> books;
     std::vector<Trade> trades;  // fills/cancels from due match at this pop_ts
+    bool observe = true;  // run this slot even when a common tick has no patches
 };
 
 struct TickView {

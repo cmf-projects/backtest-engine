@@ -90,3 +90,31 @@ TEST(RememberBook, PullOfTheTouchClearsTheSide) {
     EXPECT_TRUE(memory[0].has_ask);
     EXPECT_EQ(memory[0].ask, Px(110));
 }
+
+TEST(RememberBook, SkipsOrdersOnIdleAndDrainTicks) {
+    transport::BusBookUpdate key;
+    key.component_id = "SPOT";
+    key.kind = transport::BusBookPatchKind::Keyframe;
+    key.bids = {{Px(100), 2}};
+    key.asks = {{Px(110), 2}};
+    auto tick = TickWith(std::move(key));
+    tick.slots.resize(1);
+    tick.slots.front().slot_id = 1;
+    std::uint64_t next_oid = 1;
+    client::DensePending pending;
+    transport::BusOrderBatch batch;
+    std::vector<client::RememberedBook> memory;
+
+    tick.slots.front().observe = false;
+    client::MakeTakeBatch(tick, 1, 1, next_oid, pending, batch, memory);
+    EXPECT_TRUE(batch.orders.empty());
+    tick.slots.front().observe = true;
+    tick.n_books = 0;
+    client::MakeTakeBatch(tick, 2, 1, next_oid, pending, batch, memory);
+    ASSERT_EQ(batch.orders.size(), 1u);
+    tick.market_drain = true;
+    client::MakeTakeBatch(tick, 3, 1, next_oid, pending, batch, memory);
+    EXPECT_TRUE(batch.orders.empty());
+    EXPECT_EQ(pending.live_count(), 1u);
+    EXPECT_EQ(next_oid, 2u);
+}

@@ -44,6 +44,7 @@ struct SessionConfig {
     // This control connection is gone (peer closed the UDS). Run() finishes
     // immediately instead of waiting out drain_timeout.
     std::atomic<bool>* conn_stop = nullptr;
+    bool source_snapshot_keyframes = false;
 };
 
 class PopulationSession {
@@ -75,7 +76,8 @@ private:
     [[nodiscard]] Step OnOrders(const std::vector<std::uint8_t>& payload);
     [[nodiscard]] Step OnAdvance(const std::vector<std::uint8_t>& payload);
 
-    [[nodiscard]] Step SendTickFromPopulation();
+    [[nodiscard]] bool MarketExhausted() const;
+    [[nodiscard]] Step SendTickFromPopulation(bool market_drain);
     [[nodiscard]] population::TapePtr MakeTape(const BusComponent& component) const;
     [[nodiscard]] bool AdvanceJournals();
     void DrainJournals(std::uint64_t now_ns);
@@ -97,6 +99,7 @@ private:
     std::unique_ptr<population::Population> pop_;
     std::vector<std::uint8_t> encode_buf_;  // reused by Encode*Into
     std::vector<std::uint8_t> recv_buf_;    // reused by TryRecv
+    bool slot_observations_ = false;
     BusTick tick_buf_;                      // reused by ToBusTickInto
     BusOrderBatch order_batch_buf_;         // reused by OnOrders decode
     population::OrderBatch domain_batch_;   // reused by ToOrderBatchInto

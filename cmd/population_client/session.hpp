@@ -34,6 +34,7 @@ struct PopHandle {
     transport::ShmQueueMapping out_map;
     transport::ShmQueueMapping in_map;
     RunStats stats;
+    bool slot_observations = false;
     bool ok = false;
     std::string error;
 };

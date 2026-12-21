@@ -66,6 +66,20 @@ TEST(LoadConfig, TomlOverridesDefaults) {
     const auto cfg = LoadConfig(0, nullptr);
     EXPECT_EQ(cfg.uds_path, "/from/toml");
     EXPECT_EQ(cfg.drain_timeout_ms, 7777u);
+    EXPECT_FALSE(cfg.source_snapshot_keyframes);
+}
+
+TEST(LoadConfig, SourceSnapshotKeyframesRequiresBoolean) {
+    {
+        const auto path = WriteTemp("source_snapshot_keyframes = true\n");
+        const EnvGuard config("CONFIG", path.c_str());
+        EXPECT_TRUE(LoadConfig(0, nullptr).source_snapshot_keyframes);
+    }
+    {
+        const auto path = WriteTemp("source_snapshot_keyframes = \"true\"\n");
+        const EnvGuard config("CONFIG", path.c_str());
+        EXPECT_THROW((void)LoadConfig(0, nullptr), std::runtime_error);
+    }
 }
 
 TEST(LoadConfig, EnvOverridesToml) {

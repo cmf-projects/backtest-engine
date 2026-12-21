@@ -14,9 +14,6 @@
 
 namespace transport {
 
-// Successful OrdersAck after the final common market observation.
-inline constexpr char kMarketEof[] = "market_eof=true";
-
 using TickSizeByComponent = std::unordered_map<std::string, double>;
 
 [[nodiscard]] bool ParseDecimal(const std::string& text, double& out);
@@ -34,7 +31,7 @@ void ToOrderBatchInto(const BusOrderBatch& in, population::OrderBatch& out,
 void PrepareTickStorage(BusTick& out, std::size_t n_slots, std::size_t n_components);
 
 void ToBusTickInto(const population::TickView& in, BusTick& out,
-                   const TickSizeByComponent& tick_sizes);
+                   const TickSizeByComponent& tick_sizes, bool slot_observations = false);
 
 [[nodiscard]] BusPrice ToBusPrice(double price, double tick_size);
 [[nodiscard]] double FromBusPrice(const BusPrice& px, double tick_size);

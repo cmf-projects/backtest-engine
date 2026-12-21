@@ -3,6 +3,7 @@
 // Per-population SPSC pairs in POSIX shm (venue process owns Create/Unlink).
 // CreateAck.out_queue / in_queue are shm names; engine AttachShmQueue's them.
 
+#include "transport/bus_messages.hpp"
 #include "transport/control.hpp"
 #include "transport/shm_queue.hpp"
 
@@ -64,7 +65,9 @@ public:
         by_in_name_.emplace(raw->in_name, raw);
         by_pop_.emplace(population_id, std::move(pair));
 
-        return MakeCreateOk(population_id, raw->out_name, raw->in_name);
+        auto ack = MakeCreateOk(population_id, raw->out_name, raw->in_name);
+        ack.message = kSlotObservations;
+        return ack;
     }
 
     // Wake sessions parked on these rings (empty in-queue, or a full out-queue).
