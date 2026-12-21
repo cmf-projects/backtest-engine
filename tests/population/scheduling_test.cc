@@ -1,0 +1,272 @@
+#include "population/population.hpp"
+#include "fake_tape.hpp"
+
+#include <gtest/gtest.h>
+
+#include <memory>
+#include <tuple>
+#include <vector>
+
+namespace population::test {
+namespace {
+constexpr std::uint64_t kStart = 1'000'000'000;
+constexpr std::uint64_t kMs = 1'000'000;
+
+SnapshotEvent Quote(std::uint64_t offset, double ask = 100.01, std::uint64_t qty = 10) {
+    SnapshotEvent event;
+    event.seq = offset + 1;
+    event.ts_ns = kStart + offset;
+    event.symbol = "TEST";
+    event.bids = {{100.00, 10}};
+    event.asks = {{ask, qty}};
+    return event;
+}
+
+NewOrder Buy(std::uint64_t id = 1, double price = 100.01, std::uint64_t qty = 1,
+             std::uint32_t slot = 1, TimeInForce tif = TimeInForce::Day) {
+    return {.slot_id = slot, .client_order_id = id, .component_id = "C1",
+            .side = Side::Buy, .price = price, .qty = qty, .tif = tif};
+}
+
+// Exercise both entry points: merged Tape and the Observe/AdvanceTo journal API.
+class Replay {
+public:
+    Replay(std::vector<SnapshotEvent> events, bool journal, std::int64_t step,
+           std::vector<SlotConfig> slots = {{.slot_id = 1, .delta_ns = kMs}})
+        : events_(std::move(events)), journal_(journal) {
+        if (journal_) {
+            pop = std::make_unique<Population>(std::move(slots));
+            pop->Observe("C1", 0.01, events_[index_++]);
+            pop->StartAt(events_[0].ts_ns);
+        } else {
+            pop = std::make_unique<Population>("C1", 0.01,
+                std::make_unique<FakeTape>(events_), std::move(slots));
+            pop->Start();
+        }
+        pop->SetStepNs(step);
+        (void)pop->MakeTick();
+    }
+
+    bool Advance() {
+        if (!journal_) return pop->Advance();
+        const auto market = index_ < events_.size()
+            ? std::optional{events_[index_].ts_ns} : std::nullopt;
+        const auto next = pop->NextAdvanceTs(market);
+        if (!next) return false;
+        while (index_ < events_.size() && events_[index_].ts_ns <= *next) {
+            pop->Observe("C1", 0.01, events_[index_++]);
+        }
+        pop->AdvanceTo(*next);
+        return true;
+    }
+
+    void Submit(NewOrder order) {
+        OrderBatch batch;
+        batch.orders.push_back(std::move(order));
+        ASSERT_FALSE(pop->Submit(batch).HasFailure());
+    }
+
+    void Cancel() {
+        OrderBatch batch;
+        batch.cancels.push_back({.slot_id = 1, .client_order_id = 1});
+        ASSERT_FALSE(pop->Submit(batch).HasFailure());
+    }
+
+    std::unique_ptr<Population> pop;
+private:
+    std::vector<SnapshotEvent> events_;
+    bool journal_;
+    std::size_t index_ = 0;
+};
+
+class Scheduling : public ::testing::TestWithParam<std::tuple<bool, std::int64_t>> {
+protected:
+    Replay Open(std::vector<SnapshotEvent> events) {
+        return Replay(std::move(events), std::get<0>(GetParam()), std::get<1>(GetParam()));
+    }
+};
+
+TEST_P(Scheduling, RedundantSnapshotDoesNotChangeArrivalFill) {
+    for (bool moved : {false, true}) {
+        for (bool duplicate : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "moved=" << moved << " duplicate=" << duplicate);
+            std::vector<SnapshotEvent> events{Quote(0)};
+            if (duplicate) events.push_back(Quote(kMs));
+            events.push_back(Quote(10 * kMs, moved ? 100.02 : 100.01));
+            auto replay = Open(std::move(events));
+            replay.Submit(Buy());
+            ASSERT_TRUE(replay.Advance());
+            const auto tick = replay.pop->MakeTick();
+            EXPECT_EQ(tick.pop_ts_ns, kStart + kMs);
+            ASSERT_EQ(tick.slots[0].trades.size(), 1u);
+            EXPECT_EQ(tick.slots[0].trades[0].exec_type, ExecType::Fill);
+            EXPECT_EQ(tick.slots[0].trades[0].qty, 1u);
+            EXPECT_DOUBLE_EQ(tick.slots[0].trades[0].price, 100.01);
+            EXPECT_TRUE(tick.books.empty());
+            EXPECT_EQ(tick.slots[0].n_books, 0u); // clock advance is not fake market data
+            while (replay.Advance()) EXPECT_TRUE(replay.pop->MakeTick().slots[0].trades.empty());
+        }
+    }
+}
+
+TEST_P(Scheduling, ArrivalUsesLatestKnownBookAndNotFutureBook) {
+    auto replay = Open({Quote(0, 100.03), Quote(kMs / 2, 100.01), Quote(10 * kMs, 100.02)});
+    replay.Submit(Buy());
+    while (replay.Advance()) {
+        const auto tick = replay.pop->MakeTick();
+        if (tick.pop_ts_ns < kStart + kMs) {
+            EXPECT_TRUE(tick.slots[0].trades.empty());
+            continue;
+        }
+        ASSERT_EQ(tick.pop_ts_ns, kStart + kMs);
+        ASSERT_EQ(tick.slots[0].trades.size(), 1u);
+        EXPECT_DOUBLE_EQ(tick.slots[0].trades[0].price, 100.01);
+        return;
+    }
+    FAIL() << "arrival tick missing";
+}
+
+TEST_P(Scheduling, CancelArrivesBetweenSnapshotsBeforeMarketCross) {
+    auto replay = Open({Quote(0), Quote(10 * kMs, 100.00)});
+    replay.Submit(Buy(1, 100.00));
+    ASSERT_TRUE(replay.Advance());
+    EXPECT_EQ(replay.pop->MakeTick().pop_ts_ns, kStart + kMs);
+    replay.Cancel();
+    ASSERT_TRUE(replay.Advance());
+    const auto tick = replay.pop->MakeTick();
+    EXPECT_EQ(tick.pop_ts_ns, kStart + 2 * kMs);
+    ASSERT_EQ(tick.slots[0].trades.size(), 1u);
+    EXPECT_EQ(tick.slots[0].trades[0].exec_type, ExecType::Cancel);
+    EXPECT_EQ(replay.pop->SlotBook(1)->LiveCount(), 0u);
+    while (replay.Advance()) EXPECT_TRUE(replay.pop->MakeTick().slots[0].trades.empty());
+}
+
+TEST_P(Scheduling, MarketAtArrivalIsAppliedBeforeNewOrder) {
+    auto replay = Open({Quote(0), Quote(kMs, 100.02), Quote(10 * kMs)});
+    replay.Submit(Buy(1, 100.01, 1, 1, TimeInForce::Ioc));
+    ASSERT_TRUE(replay.Advance());
+    const auto tick = replay.pop->MakeTick();
+    EXPECT_EQ(tick.pop_ts_ns, kStart + kMs);
+    ASSERT_EQ(tick.slots[0].trades.size(), 1u);
+    EXPECT_EQ(tick.slots[0].trades[0].exec_type, ExecType::Cancel);
+}
+
+TEST_P(Scheduling, MarketAtCancelArrivalMatchesBeforeCancel) {
+    auto replay = Open({Quote(0), Quote(2 * kMs, 100.00), Quote(10 * kMs)});
+    replay.Submit(Buy(1, 100.00));
+    ASSERT_TRUE(replay.Advance());
+    EXPECT_TRUE(replay.pop->MakeTick().slots[0].trades.empty());
+    replay.Cancel();
+    ASSERT_TRUE(replay.Advance());
+    const auto tick = replay.pop->MakeTick();
+    EXPECT_EQ(tick.pop_ts_ns, kStart + 2 * kMs);
+    ASSERT_EQ(tick.slots[0].trades.size(), 1u);
+    EXPECT_EQ(tick.slots[0].trades[0].exec_type, ExecType::Fill);
+}
+
+TEST_P(Scheduling, EofDrainsArrivalAndCancelButDoesNotPollRestingOrders) {
+    auto replay = Open({Quote(0)});
+    replay.Submit(Buy(1, 100.01, 11)); // ten aggressive fills, one lot rests
+    ASSERT_TRUE(replay.Advance());
+    const auto first = replay.pop->MakeTick();
+    EXPECT_EQ(first.pop_ts_ns, kStart + kMs);
+    ASSERT_EQ(first.slots[0].trades.size(), 1u);
+    EXPECT_EQ(first.slots[0].trades[0].qty, 10u);
+    EXPECT_EQ(first.slots[0].trades[0].leaves, 1u);
+    replay.Cancel();
+    ASSERT_TRUE(replay.Advance());
+    const auto second = replay.pop->MakeTick();
+    EXPECT_EQ(second.pop_ts_ns, kStart + 2 * kMs);
+    ASSERT_EQ(second.slots[0].trades.size(), 1u);
+    EXPECT_EQ(second.slots[0].trades[0].exec_type, ExecType::Cancel);
+    EXPECT_FALSE(replay.Advance());
+
+    auto resting = Open({Quote(0)});
+    resting.Submit(Buy(1, 99.99));
+    ASSERT_TRUE(resting.Advance());
+    EXPECT_TRUE(resting.pop->MakeTick().slots[0].trades.empty());
+    EXPECT_FALSE(resting.Advance());
+}
+
+TEST_P(Scheduling, OtherOrderArrivalDoesNotRefillRestingRemainder) {
+    auto replay = Open({Quote(0, 100.01, 1), Quote(10 * kMs, 100.02)});
+    replay.Submit(Buy(1, 100.01, 2));
+    ASSERT_TRUE(replay.Advance());
+    const auto first = replay.pop->MakeTick();
+    ASSERT_EQ(first.slots[0].trades.size(), 1u);
+    EXPECT_EQ(first.slots[0].trades[0].qty, 1u);
+    replay.Submit(Buy(2, 99.99));
+    ASSERT_TRUE(replay.Advance());
+    const auto second = replay.pop->MakeTick();
+    EXPECT_EQ(second.pop_ts_ns, kStart + 2 * kMs);
+    EXPECT_TRUE(second.slots[0].trades.empty());
+    ASSERT_NE(replay.pop->SlotBook(1)->FindLive(1), nullptr);
+    EXPECT_EQ(replay.pop->SlotBook(1)->FindLive(1)->leaves, 1u);
+}
+
+TEST_P(Scheduling, SessionGapDoesNotSkipArrival) {
+    auto replay = Open({Quote(0), Quote(kSessionGapNs + 10 * kMs, 100.02)});
+    replay.Submit(Buy());
+    ASSERT_TRUE(replay.Advance());
+    const auto tick = replay.pop->MakeTick();
+    EXPECT_EQ(tick.pop_ts_ns, kStart + kMs);
+    ASSERT_EQ(tick.slots[0].trades.size(), 1u);
+    EXPECT_EQ(tick.slots[0].trades[0].exec_type, ExecType::Fill);
+}
+
+INSTANTIATE_TEST_SUITE_P(TapeAndJournal, Scheduling,
+    ::testing::Combine(::testing::Bool(), ::testing::Values(std::int64_t{-1}, std::int64_t{10 * kMs})));
+
+TEST(SchedulingGrid, ArrivalTicksDoNotMoveGrid) {
+    for (bool journal : {false, true}) {
+        Replay replay({Quote(0), Quote(30 * kMs)}, journal, 10 * kMs);
+        replay.Submit(Buy());
+        ASSERT_TRUE(replay.Advance());
+        EXPECT_EQ(replay.pop->MakeTick().pop_ts_ns, kStart + kMs);
+        ASSERT_TRUE(replay.Advance());
+        EXPECT_EQ(replay.pop->MakeTick().pop_ts_ns, kStart + 10 * kMs);
+        ASSERT_TRUE(replay.Advance());
+        EXPECT_EQ(replay.pop->MakeTick().pop_ts_ns, kStart + 20 * kMs);
+    }
+}
+
+TEST(SchedulingBundle, UnrelatedInstrumentCannotChangeFillTimeOrRefillRemainder) {
+    for (bool unrelated : {false, true}) {
+        std::vector<ComponentSpec> components;
+        components.push_back({"C1", 0.01, std::make_unique<FakeTape>(
+            std::vector{Quote(0, 100.01, 1), Quote(10 * kMs, 100.02)})});
+        if (unrelated) components.push_back({"C2", 0.01, std::make_unique<FakeTape>(
+            std::vector{Quote(0), Quote(2 * kMs, 100.02)})});
+        Population pop(std::move(components), {{.slot_id = 1, .delta_ns = kMs}});
+        pop.Start();
+        (void)pop.MakeTick();
+        OrderBatch batch;
+        batch.orders.push_back(Buy(1, 100.01, 2));
+        ASSERT_FALSE(pop.Submit(batch).HasFailure());
+        ASSERT_TRUE(pop.Advance());
+        const auto tick = pop.MakeTick();
+        EXPECT_EQ(tick.pop_ts_ns, kStart + kMs);
+        ASSERT_EQ(tick.slots[0].trades.size(), 1u);
+        EXPECT_EQ(tick.slots[0].trades[0].qty, 1u);
+        while (pop.Advance()) EXPECT_TRUE(pop.MakeTick().slots[0].trades.empty());
+    }
+}
+
+TEST(SchedulingSlots, EachSlotArrivesAtItsOwnDelay) {
+    Replay replay({Quote(0), Quote(10 * kMs, 100.02)}, false, -1,
+                  {{.slot_id = 1, .delta_ns = 2 * kMs}, {.slot_id = 2, .delta_ns = kMs}});
+    replay.Submit(Buy(1, 100.01, 1, 1));
+    replay.Submit(Buy(1, 100.01, 1, 2));
+    ASSERT_TRUE(replay.Advance());
+    const auto first = replay.pop->MakeTick();
+    EXPECT_EQ(first.pop_ts_ns, kStart + kMs);
+    EXPECT_TRUE(first.slots[0].trades.empty());
+    ASSERT_EQ(first.slots[1].trades.size(), 1u);
+    ASSERT_TRUE(replay.Advance());
+    const auto second = replay.pop->MakeTick();
+    EXPECT_EQ(second.pop_ts_ns, kStart + 2 * kMs);
+    ASSERT_EQ(second.slots[0].trades.size(), 1u);
+    EXPECT_TRUE(second.slots[1].trades.empty());
+}
+} // namespace
+} // namespace population::test

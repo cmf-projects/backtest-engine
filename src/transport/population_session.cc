@@ -237,7 +237,6 @@ PopulationSession::Step PopulationSession::OnOpen(const std::vector<std::uint8_t
         if (open.step_ns == 0 || open.step_ns < -1) {
             throw std::runtime_error("bad step_ns");
         }
-        step_ns_ = open.step_ns;
         if (specs.empty()) {
             std::uint64_t start = 0;
             bool any = false;
@@ -374,23 +373,12 @@ bool PopulationSession::AdvanceJournals() {
             pending = head.event.ts_ns;
         }
     }
-    if (!pending.has_value()) {
+    const auto next = pop_->NextAdvanceTs(pending);
+    if (!next) {
         return false;
     }
-    const std::uint64_t pop = pop_->clock().pop_ts_ns();
-    std::uint64_t next = 0;
-    if (*pending > pop && (*pending - pop) > population::kSessionGapNs) {
-        next = *pending;
-    } else if (step_ns_ == -1) {
-        next = *pending;
-    } else {
-        next = pop + static_cast<std::uint64_t>(step_ns_);
-    }
-    if (next <= pop) {
-        return false;
-    }
-    DrainJournals(next);
-    pop_->AdvanceTo(next);
+    DrainJournals(*next);
+    pop_->AdvanceTo(*next);
     return true;
 }
 

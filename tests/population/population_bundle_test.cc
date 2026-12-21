@@ -452,7 +452,7 @@ std::vector<TimedTrade> RunDeterminismScenario() {
     EXPECT_EQ(submitted.order_results[0], OrderResult::Ok);
     EXPECT_EQ(submitted.order_results[1], OrderResult::Ok);
 
-    // Merge advances: 200 (fut), 300 (spot), 400 (fut).
+    // Advances: 101 (arrivals), 200 (fut), 300 (spot), 400 (fut).
     while (pop.Advance()) {
         const auto tick = pop.MakeTick();
         EXPECT_EQ(tick.slots.size(), 1u);
@@ -487,11 +487,11 @@ TEST(PopulationBundle, TwoRunsSameTrades) {
         }
         if (t.trade.component_id == "fut") {
             saw_fut = true;
-            EXPECT_EQ(t.pop_ts_ns, 200u);
+            EXPECT_EQ(t.pop_ts_ns, 101u);
         }
         if (t.trade.component_id == "spot") {
             saw_spot = true;
-            EXPECT_EQ(t.pop_ts_ns, 200u);  // effective at 101; first match chance at 200
+            EXPECT_EQ(t.pop_ts_ns, 101u);  // arrival is independent of market timestamps
         }
     }
     EXPECT_TRUE(saw_fut);

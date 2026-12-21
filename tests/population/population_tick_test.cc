@@ -165,7 +165,13 @@ TEST(PopulationTick, MdLagAppliesCurrentImpactToOldFileSnap) {
     });
     EXPECT_EQ(pop.Submit(batch).order_results[0], OrderResult::Ok);
 
-    ASSERT_TRUE(pop.Advance());  // pop=200 → fill @ ask; eaten=4
+    ASSERT_TRUE(pop.Advance());  // pop=101: fill arrives before the lagged book
+    const auto arrival = pop.MakeTick();
+    EXPECT_EQ(arrival.pop_ts_ns, 101u);
+    ASSERT_EQ(arrival.slots[0].trades.size(), 1u);
+    EXPECT_EQ(arrival.slots[0].trades[0].qty, 4u);
+    EXPECT_EQ(arrival.slots[0].n_books, 0u);
+    ASSERT_TRUE(pop.Advance());  // pop=200: lagged book is now visible
     const auto tick = pop.MakeTick();
     // First visible book, and the only slot sees it: shared keyframe.
     // view_ts=100: file ask still 10, current eaten 4 → effective 6
@@ -239,7 +245,7 @@ TEST(PopulationTick, GapShorterThanThresholdKeepsTheStep) {
     EXPECT_EQ(pop.MakeTick().slots[0].n_books, 0u);
 }
 
-TEST(PopulationTick, OrderDueInsideAGapFillsAtTheOpen) {
+TEST(PopulationTick, OrderDueInsideAGapFillsAtArrival) {
     constexpr std::uint64_t kOpen = 100 + kSessionGapNs + 1;
     auto tape = std::make_unique<FakeTape>(std::vector<SnapshotEvent>{
         Ev(1, 100, {{100.0, 10}}, {{101.0, 5}}),
@@ -263,7 +269,7 @@ TEST(PopulationTick, OrderDueInsideAGapFillsAtTheOpen) {
     EXPECT_EQ(pop.Submit(batch).order_results[0], OrderResult::Ok);
 
     ASSERT_TRUE(pop.Advance());
-    EXPECT_EQ(pop.clock().pop_ts_ns(), kOpen);
+    EXPECT_EQ(pop.clock().pop_ts_ns(), 150u);
     const auto tick = pop.MakeTick();
     ASSERT_EQ(tick.slots[0].trades.size(), 1u);
     EXPECT_EQ(tick.slots[0].trades[0].exec_type, ExecType::Fill);

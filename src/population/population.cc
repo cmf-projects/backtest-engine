@@ -138,12 +138,16 @@ void Population::StartAt(std::uint64_t ts_ns) {
         throw std::logic_error("population: already started");
     }
     clock_.Start(ts_ns);
+    grid_origin_ts_ns_ = ts_ns;
     started_ = true;
 }
 
 void Population::AdvanceTo(std::uint64_t ts_ns) {
     if (!started_) {
         throw std::logic_error("population: AdvanceTo before Start");
+    }
+    if (ts_ns > clock_.pop_ts_ns() && ts_ns - clock_.pop_ts_ns() > kSessionGapNs) {
+        grid_origin_ts_ns_ = ts_ns;
     }
     clock_.AdvanceTo(ts_ns);
     matched_this_pop_ = false;
@@ -176,6 +180,7 @@ bool Population::Observe(const std::string& component_id, double tick_size, cons
         component->current_.emplace();
     }
     AssignSnapshot(*component->current_, snap);
+    component->updated_since_match_ = true;
     if (component->window_.empty() || snap.ts_ns > component->window_.head_ts_ns()) {
         component->window_.Append(*component->current_);
     }
@@ -342,6 +347,7 @@ void Population::ApplyMergedStep(const MergedStep& step) {
             component->current_->asks.reserve(kMaxLevelsPerSide);
         }
         AssignSnapshot(*component->current_, *snap.snap);
+        component->updated_since_match_ = true;
         component->window_.Append(*component->current_);
     }
 }
@@ -354,6 +360,7 @@ void Population::Start() {
         throw std::runtime_error("population: empty merged tape on Start");
     }
     clock_.Start(step_scratch_.ts_ns);
+    grid_origin_ts_ns_ = step_scratch_.ts_ns;
     ApplyMergedStep(step_scratch_);
     started_ = true;
 }
@@ -426,10 +433,13 @@ void Population::MatchDueIfNeeded() {
             impact.ApplyTo(match_bids_scratch_, match_asks_scratch_, component.tick_size());
             state.orders.MatchDue(pop, match_bids_scratch_, match_asks_scratch_,
                                   component.tick_size(), &impact, component.component_id(),
-                                  state.pending);
+                                  state.pending, component.updated_since_match_);
         }
     }
 
+    for (Component& component : components_) {
+        component.updated_since_match_ = false;
+    }
     last_match_pop_ts_ns_ = pop;
     matched_this_pop_ = true;
 }
@@ -662,6 +672,30 @@ const TickView& Population::MakeTick() {
     return tick_scratch_;
 }
 
+std::optional<std::uint64_t> Population::NextAdvanceTs(
+    std::optional<std::uint64_t> market_ts) const {
+    if (!started_) {
+        throw std::logic_error("population: NextAdvanceTs before Start");
+    }
+    const std::uint64_t pop = clock_.pop_ts_ns();
+    std::optional<std::uint64_t> next = market_ts;
+    if (market_ts && step_ns_ > 0 &&
+        !(*market_ts > pop && *market_ts - pop > kSessionGapNs)) {
+        const auto step = static_cast<std::uint64_t>(step_ns_);
+        const auto until_grid = step - (pop - grid_origin_ts_ns_) % step;
+        if (until_grid <= std::numeric_limits<std::uint64_t>::max() - pop) {
+            next = pop + until_grid;
+        }
+    }
+    for (const SlotState& state : slot_state_) {
+        const auto arrival = state.orders.NextArrivalAfter(pop);
+        if (arrival && (!next || *arrival < *next)) {
+            next = arrival;
+        }
+    }
+    return next;
+}
+
 bool Population::Advance() {
     if (!started_) {
         throw std::logic_error("population: Advance before Start");
@@ -669,33 +703,12 @@ bool Population::Advance() {
     if (ended_) {
         return false;
     }
-    if (step_ns_ == -1) {
-        if (!merge_->NextInto(step_scratch_)) {
-            ended_ = true;
-            return false;
-        }
-        clock_.AdvanceTo(step_scratch_.ts_ns);
-        ApplyMergedStep(step_scratch_);
-        matched_this_pop_ = false;
-        return true;
-    }
-
-    const auto pending_ts = merge_->PeekTs();
-    if (!pending_ts.has_value()) {
+    const auto next_ts = NextAdvanceTs(merge_->PeekTs());
+    if (!next_ts) {
         ended_ = true;
         return false;
     }
-    const std::uint64_t pop = clock_.pop_ts_ns();
-    std::uint64_t next = 0;
-    if (*pending_ts > pop && (*pending_ts - pop) > kSessionGapNs) {
-        next = *pending_ts;
-    } else {
-        if (static_cast<std::uint64_t>(step_ns_) > std::numeric_limits<std::uint64_t>::max() - pop) {
-            ended_ = true;
-            return false;
-        }
-        next = pop + static_cast<std::uint64_t>(step_ns_);
-    }
+    const std::uint64_t next = *next_ts;
     while (const auto pending = merge_->PeekTs()) {
         if (*pending > next) {
             break;
@@ -732,8 +745,7 @@ bool Population::Advance() {
         }
 #endif
     }
-    clock_.AdvanceTo(next);
-    matched_this_pop_ = false;
+    AdvanceTo(next);
     return true;
 }
 

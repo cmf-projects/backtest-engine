@@ -146,7 +146,9 @@ TEST(MatchDue, RestingBuyFillsAtItsPriceWhenMarketTradesThrough) {
     batch.orders.push_back(NewOrder{1, 7, "C1", Side::Buy, 100.0, 4, TimeInForce::Day});
     ASSERT_EQ(pop.Submit(batch).order_results[0], OrderResult::Ok);
 
-    ASSERT_TRUE(pop.Advance());  // 200, ask still 101, order rests inside the spread
+    ASSERT_TRUE(pop.Advance());  // 150: order arrives and rests inside the spread
+    EXPECT_EQ(pop.MakeTick().pop_ts_ns, 150u);
+    ASSERT_TRUE(pop.Advance());  // 200, ask still 101, order remains resting
     EXPECT_TRUE(pop.MakeTick().slots[0].trades.empty());
     EXPECT_EQ(pop.SlotBook(1)->LiveCount(), 1u);
 

@@ -209,6 +209,7 @@ if(CMF_BUILD_TESTS)
 
   add_executable(population_tests
     tests/population/population_tick_test.cc
+    tests/population/scheduling_test.cc
     tests/population/population_bundle_test.cc
     tests/population/tape_window_test.cc
     tests/population/merged_tape_test.cc
@@ -239,6 +240,8 @@ if(CMF_BUILD_TESTS)
   target_link_libraries(transport_tests PRIVATE
     cmf::transport
     GTest::gtest_main)
+  target_compile_definitions(transport_tests PRIVATE
+    CMF_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata")
   gtest_discover_tests(transport_tests)
 
   add_executable(dataset_tests

@@ -67,9 +67,29 @@ OrderResult SlotOrders::ScheduleCancel(std::uint64_t client_order_id,
     return OrderResult::NoSuchOrder;
 }
 
+std::optional<std::uint64_t> SlotOrders::NextArrivalAfter(std::uint64_t now_ns) const {
+    std::optional<std::uint64_t> next;
+    auto consider = [&](std::uint64_t ts) {
+        if (ts > now_ns && (!next || ts < *next)) {
+            next = ts;
+        }
+    };
+    for (const WorkingOrder& order : orders_) {
+        if (order.leaves == 0) {
+            continue;
+        }
+        if (!order.rested) {
+            consider(order.effective_ts_ns);
+        }
+        consider(order.cancel_effective_ts_ns);
+    }
+    return next;
+}
+
 void SlotOrders::MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids,
                           std::vector<Level>& asks, double tick_size, ImpactState* impact,
-                          const std::string& component_id, std::vector<Trade>& trades) {
+                          const std::string& component_id, std::vector<Trade>& trades,
+                          bool match_resting) {
     for (WorkingOrder& working : orders_) {
         if (working.leaves == 0 || working.component_id != component_id) {
             continue;
@@ -81,6 +101,15 @@ void SlotOrders::MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids,
             continue;
         }
         if (working.effective_ts_ns > pop_ts_ns) {
+            continue;
+        }
+        // An arrival-only tick is not another market observation. Do not refill
+        // resting orders from an unchanged snapshot (including another symbol's tick).
+        if (working.rested && !match_resting) {
+            if (working.cancel_effective_ts_ns != 0 &&
+                working.cancel_effective_ts_ns <= pop_ts_ns) {
+                PushCancel(working, trades);
+            }
             continue;
         }
 

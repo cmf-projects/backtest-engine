@@ -20,8 +20,8 @@
 
 namespace population {
 
-// A hole longer than this is a closed session (night, weekend), not a quiet
-// stretch of the bar grid. One Advance lands on the next quote. One hour.
+// A hole longer than this skips empty observation-grid ticks. Order/cancel
+// arrivals still run against the last known book. This is not a session calendar.
 inline constexpr std::uint64_t kSessionGapNs = 3'600'000'000'000ULL;
 
 // One Open.components[] row + its tape.
@@ -49,6 +49,7 @@ private:
     double tick_size_ = 0.0;
     std::optional<SnapshotEvent> current_;
     TapeWindow window_;
+    bool updated_since_match_ = false;
 };
 
 // Bundle population (1…kMaxComponents): one pop_ts, per-component FileBook/TapeWindow,
@@ -76,10 +77,15 @@ public:
 
     [[nodiscard]] bool Advance();
 
-    // -1: each Advance jumps to the next dataset timestamp.
-    // > 0: each Advance moves pop_ts by this many nanoseconds. Dataset snaps
-    // are applied when pop_ts reaches them; between snaps the book is kept.
-    // A hole longer than kSessionGapNs jumps to the next quote instead.
+    // Shared scheduler for Tape and externally supplied journal snapshots.
+    // Includes in-flight order/cancel arrivals, even after market EOF.
+    [[nodiscard]] std::optional<std::uint64_t> NextAdvanceTs(
+        std::optional<std::uint64_t> market_ts) const;
+
+    // -1: market events and order/cancel arrivals.
+    // > 0: fixed observation grid plus exact order/cancel arrivals. Arrivals
+    // do not shift the grid. Snaps through each tick are applied before matching.
+    // A hole longer than kSessionGapNs skips empty grid ticks, not arrivals.
     void SetStepNs(std::int64_t step_ns);
 
     // No tapes. The session feeds snaps as rows arrive and drops them after expiry.
@@ -175,8 +181,9 @@ private:
     // Bumped once per Submit that carries cancels. Distinguishes a repeat cancel
     // inside that batch from a cancel in a later batch.
     std::uint32_t cancel_stamp_ = 0;
-    // -1 follows dataset timestamps. A positive value is a fixed pop_ts step.
+    // -1 follows dataset timestamps. A positive value is an observation grid.
     std::int64_t step_ns_ = -1;
+    std::uint64_t grid_origin_ts_ns_ = 0;
     OrderBatchResult submit_result_;
 };
 

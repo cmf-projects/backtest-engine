@@ -303,6 +303,9 @@ TEST(OrderSubmit, BookFillsWhileCancelIsStillInFlight) {
     order.orders.push_back(Buy(1, 101.0, 1));
     ASSERT_EQ(pop.Submit(order).order_results[0], OrderResult::Ok);
 
+    ASSERT_TRUE(pop.Advance());  // 150: order arrives, ask still 105
+    EXPECT_TRUE(pop.MakeTick().slots[0].trades.empty());
+    EXPECT_EQ(pop.clock().pop_ts_ns(), 150u);
     ASSERT_TRUE(pop.Advance());  // 160, ask still 105
     EXPECT_TRUE(pop.MakeTick().slots[0].trades.empty());
 
@@ -319,7 +322,7 @@ TEST(OrderSubmit, BookFillsWhileCancelIsStillInFlight) {
     EXPECT_EQ(pop.SlotBook(1)->LiveCount(), 0u);
 }
 
-TEST(OrderSubmit, CancelPastDueDoesNotFill) {
+TEST(OrderSubmit, CancelArrivesBeforeLaterCross) {
     Population pop = MakeAskPop({
         EvAsk(100, 105.0),
         EvAsk(160, 105.0),
@@ -332,6 +335,8 @@ TEST(OrderSubmit, CancelPastDueDoesNotFill) {
     order.orders.push_back(Buy(1, 101.0, 1));
     ASSERT_EQ(pop.Submit(order).order_results[0], OrderResult::Ok);
 
+    ASSERT_TRUE(pop.Advance());  // 150: order arrives
+    EXPECT_TRUE(pop.MakeTick().slots[0].trades.empty());
     ASSERT_TRUE(pop.Advance());  // 160
     EXPECT_TRUE(pop.MakeTick().slots[0].trades.empty());
 
@@ -339,9 +344,14 @@ TEST(OrderSubmit, CancelPastDueDoesNotFill) {
     cancel.cancels.push_back(CancelOrder{.slot_id = 1, .client_order_id = 1});
     ASSERT_EQ(pop.Submit(cancel).cancel_results[0], OrderResult::Ok);
 
-    ASSERT_TRUE(pop.Advance());  // 250 > 210
+    ASSERT_TRUE(pop.Advance());  // 210: cancellation arrives before the market cross
     const auto tick = pop.MakeTick();
+    EXPECT_EQ(tick.pop_ts_ns, 210u);
     ASSERT_EQ(tick.slots[0].trades.size(), 1u);
     EXPECT_EQ(tick.slots[0].trades[0].exec_type, ExecType::Cancel);
     EXPECT_EQ(pop.SlotBook(1)->LiveCount(), 0u);
+    ASSERT_TRUE(pop.Advance());  // 250: cancelled order cannot fill
+    const auto crossed = pop.MakeTick();
+    EXPECT_EQ(crossed.pop_ts_ns, 250u);
+    EXPECT_TRUE(crossed.slots[0].trades.empty());
 }
