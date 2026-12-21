@@ -80,6 +80,8 @@ public:
     // Includes in-flight order/cancel arrivals, even after market EOF.
     [[nodiscard]] std::optional<std::uint64_t> NextAdvanceTs(
         std::optional<std::uint64_t> market_ts);
+    // An arrival can consume the final row before every slot observes it.
+    [[nodiscard]] bool HasPendingCommonTick() const { return next_common_ts_.has_value(); }
     [[nodiscard]] bool TapeExhausted() const { return merge_ && !merge_->PeekTs(); }
 
     // -1: market events and order/cancel arrivals.
