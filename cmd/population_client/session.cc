@@ -97,7 +97,9 @@ bool RunPopulationLoop(PopHandle& pop, const Config& cfg, EndedHub& hub) {
     encode_buf.reserve(512);
     payload.reserve(512);
 
-    EncodeBusOpenInto(MakeOpen(pop.population_id, cfg), encode_buf);
+    auto open = MakeOpen(pop.population_id, cfg);
+    open.slot_observations = pop.slot_observations;
+    EncodeBusOpenInto(open, encode_buf);
     if (!in.TrySend(BusMsgType::Open, encode_buf)) {
         pop.error = "Open send failed";
         return false;

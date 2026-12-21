@@ -14,6 +14,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -1284,7 +1285,7 @@ TEST(PopulationSession, FullRingTimeoutIsFatal) {
     EXPECT_EQ(registry.size(), 0u);
 }
 
-class LastCommonAfterForeignOrder : public ::testing::TestWithParam<bool> {};
+class LastCommonAfterForeignOrder : public ::testing::TestWithParam<std::tuple<bool, bool>> {};
 
 TEST_P(LastCommonAfterForeignOrder, DeliversFinalObservationBeforeEof) {
     constexpr std::uint64_t ms = 1'000'000;
@@ -1293,15 +1294,16 @@ TEST_P(LastCommonAfterForeignOrder, DeliversFinalObservationBeforeEof) {
         for (bool active_b : {false, true}) {
             SCOPED_TRACE(active_b);
             auto open = MakeTestOpen("last-common", 2);
-            const bool opt_in = GetParam();
-            // The Feather fixture ends two minutes after its first row. In
-            // both runs B's first arrival reads the last row halfway to the grid.
+            const auto [opt_in, early_a] = GetParam();
+            // A always fills just after the grid. If submitted early, only
+            // an active B sends a batch on the final common tick. Otherwise
+            // B can consume the last row halfway to the grid.
             const std::uint64_t delay_b = journal ? 120'000 * ms : 5 * ms;
             const auto grid = 2 * delay_b;
             const BusPrice crossing{.whole = journal ? 54 : 100};
             const BusPrice passive{.whole = journal ? 52 : 99};
             open.step_ns = grid;
-            open.slots[0].delta_ns = ms;
+            open.slots[0].delta_ns = early_a ? grid + ms : ms;
             open.slots[1].delta_ns = delay_b;
             if (journal) {
                 open.components[0].sec_code = "*";
@@ -1353,7 +1355,9 @@ TEST_P(LastCommonAfterForeignOrder, DeliversFinalObservationBeforeEof) {
                 ASSERT_EQ(tick.slots.size(), 2u);
                 if (ticks == 1) start = tick.pop_ts_ns;
                 const auto elapsed = tick.pop_ts_ns - start;
-                EXPECT_EQ(tick.slots[0].observe, !opt_in || elapsed != delay_b);
+                EXPECT_EQ(tick.market_drain, opt_in && elapsed > grid);
+                EXPECT_EQ(tick.slots[0].observe, !opt_in || elapsed == 0 ||
+                          elapsed == grid || elapsed == grid + ms);
                 EXPECT_EQ(tick.slots[1].observe, !opt_in || elapsed != grid + ms);
                 if (elapsed == grid) {
                     EXPECT_GT(tick.slots[0].n_books, 0u);
@@ -1364,8 +1368,10 @@ TEST_P(LastCommonAfterForeignOrder, DeliversFinalObservationBeforeEof) {
                     fills_a += trade.qty;
                 }
                 // Honor the population-wide stop signal as the client does.
-                const bool send_b = active_b && (elapsed == 0 || elapsed == delay_b);
-                if (!eof && (send_b || elapsed == grid)) {
+                const bool send_b = active_b && (early_a ? elapsed == grid :
+                                                (elapsed == 0 || elapsed == delay_b));
+                const bool send_a = elapsed == (early_a ? 0 : grid);
+                if (!eof && (send_b || send_a)) {
                     BusOrderBatch batch;
                     batch.orders.push_back(BusOrder{
                         .slot_id = send_b ? 2u : 1u,
@@ -1386,7 +1392,7 @@ TEST_P(LastCommonAfterForeignOrder, DeliversFinalObservationBeforeEof) {
                 ASSERT_TRUE(in.TrySend(BusMsgType::Advance, EncodeBusAdvance()));
             }
             EXPECT_EQ(ticks, active_b ? 4 : 3);
-            EXPECT_TRUE(eof);
+            EXPECT_EQ(eof, !early_a || active_b);
             EXPECT_EQ(fills_a, 1u);
             SessionEnded ended;
             ASSERT_TRUE(WaitSessionEnded(conn, ended));
@@ -1396,7 +1402,8 @@ TEST_P(LastCommonAfterForeignOrder, DeliversFinalObservationBeforeEof) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(LegacyAndOptIn, LastCommonAfterForeignOrder, ::testing::Bool());
+INSTANTIATE_TEST_SUITE_P(LegacyAndOptIn, LastCommonAfterForeignOrder,
+                         ::testing::Combine(::testing::Bool(), ::testing::Bool()));
 
 // Real FeatherJournal -> session scheduler -> wire tick, with no intervening rows.
 TEST(PopulationSession, JournalDeliversArrivalAndCancelBetweenSnapshots) {
