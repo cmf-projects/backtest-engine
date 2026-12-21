@@ -55,13 +55,14 @@ void AbortPopulationSession(transport::UdsConn& conn, transport::QueueRegistry& 
 }
 
 void RunPopulationSession(transport::UdsConn& conn, transport::QueueRegistry& registry,
-                          std::string population_id, std::uint32_t drain_timeout_ms,
+                          std::string population_id, const Config& cfg,
                           std::atomic<bool>* shutdown, std::atomic<bool>* conn_stop) {
     const std::string id = population_id;
     try {
         transport::SessionConfig session_cfg;
         session_cfg.population_id = std::move(population_id);
-        session_cfg.drain_timeout_ms = drain_timeout_ms;
+        session_cfg.drain_timeout_ms = cfg.drain_timeout_ms;
+        session_cfg.source_snapshot_keyframes = cfg.source_snapshot_keyframes;
         session_cfg.shutdown = shutdown;
         session_cfg.conn_stop = conn_stop;
 
@@ -148,7 +149,7 @@ int App::Run() {
                 LOG_INFO("start population_id={}", ack.population_id);
 
                 sessions.emplace_back(RunPopulationSession, std::ref(conn), std::ref(registry),
-                                      ack.population_id, cfg_.drain_timeout_ms, &shutdown,
+                                      ack.population_id, std::cref(cfg_), &shutdown,
                                       &conn_stop);
             }
 

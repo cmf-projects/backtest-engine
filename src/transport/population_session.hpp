@@ -44,6 +44,7 @@ struct SessionConfig {
     // This control connection is gone (peer closed the UDS). Run() finishes
     // immediately instead of waiting out drain_timeout.
     std::atomic<bool>* conn_stop = nullptr;
+    bool source_snapshot_keyframes = false;
 };
 
 class PopulationSession {

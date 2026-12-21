@@ -10,6 +10,7 @@ namespace population_venue {
 struct Config {
     std::string uds_path = "/tmp/cmf-population.sock";
     std::uint32_t drain_timeout_ms = transport::kDefaultDrainTimeoutMs;
+    bool source_snapshot_keyframes = false;
 };
 
 // Default TOML: options/population_venue.toml.

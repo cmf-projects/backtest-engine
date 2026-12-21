@@ -415,16 +415,16 @@ const SnapshotEvent* Population::ViewSnap(const SlotConfig& cfg,
     return component.window().AtOrBefore(pop - cfg.md_lag_ns);
 }
 
-bool Population::EffectiveViewInto(const SlotConfig& cfg, const Component& component,
-                                   const ImpactState& impact, SnapshotEvent& out) const {
+const SnapshotEvent* Population::EffectiveView(const SlotConfig& cfg, const Component& component,
+                                               const ImpactState& impact) {
     // TZ §8.4 P0: old file snap @ view_ts, minus *current* eaten (not historical).
     const SnapshotEvent* snap = ViewSnap(cfg, component);
-    if (snap == nullptr) {
-        return false;
+    if (snap == nullptr || !impact.enabled()) {
+        return snap;
     }
-    AssignSnapshot(out, *snap);
-    impact.ApplyTo(out.bids, out.asks, component.tick_size());
-    return true;
+    AssignSnapshot(view_scratch_, *snap);
+    impact.ApplyTo(view_scratch_.bids, view_scratch_.asks, component.tick_size());
+    return &view_scratch_;
 }
 
 void Population::TrimWindowForLags() {
@@ -507,7 +507,7 @@ bool Population::SeedSharedFirstTick() {
             return false;
         }
         for (std::size_t ci = 0; ci < components_.size(); ++ci) {
-            if (state.send[ci].has_sent) {
+            if (state.send[ci].last_source_ts_ns != 0) {
                 return false;
             }
         }
@@ -523,20 +523,12 @@ bool Population::SeedSharedFirstTick() {
     auto capture = [&](std::size_t si, std::size_t ci, Sides& out) -> bool {
         const Component& component = components_[ci];
         const ImpactState& impact = slot_state_[si].impact[ci];
-        if (!impact.enabled()) {
-            const SnapshotEvent* snap = ViewSnap(slots_[si], component);
-            if (snap == nullptr) {
-                return false;
-            }
-            out.bids = snap->bids;
-            out.asks = snap->asks;
-            return true;
-        }
-        if (!EffectiveViewInto(slots_[si], component, impact, view_scratch_)) {
+        const auto* snap = EffectiveView(slots_[si], component, impact);
+        if (snap == nullptr) {
             return false;
         }
-        out.bids = view_scratch_.bids;
-        out.asks = view_scratch_.asks;
+        out.bids = snap->bids;
+        out.asks = snap->asks;
         return true;
     };
 
@@ -568,11 +560,13 @@ bool Population::SeedSharedFirstTick() {
     }
 
     for (std::size_t i = 0; i < shared.size(); ++i) {
-        for (SlotState& state : slot_state_) {
-            ComponentSend& send = state.send[shared_ci[i]];
+        const auto ci = shared_ci[i];
+        for (std::size_t si = 0; si < slots_.size(); ++si) {
+            ComponentSend& send = slot_state_[si].send[ci];
             send.last_bids = shared[i].bids;
             send.last_asks = shared[i].asks;
-            send.has_sent = true;
+            // Equal effective books can have different source timestamps across lags.
+            send.last_source_ts_ns = ViewSnap(slots_[si], components_[ci])->ts_ns;
         }
     }
     tick_scratch_.books = std::move(shared);
@@ -631,56 +625,32 @@ const TickView& Population::MakeTick() {
             if (!component.present()) {
                 continue;
             }
-            const ImpactState& impact = state.impact[ci];
-            const std::vector<Level>* view_bids = nullptr;
-            const std::vector<Level>* view_asks = nullptr;
-            if (!impact.enabled()) {
-                const SnapshotEvent* file_view = ViewSnap(cfg, component);
-                if (file_view == nullptr) {
-                    continue;
-                }
-                view_bids = &file_view->bids;
-                view_asks = &file_view->asks;
-            } else {
-                if (!EffectiveViewInto(cfg, component, impact, view_scratch_)) {
-                    continue;
-                }
-                view_bids = &view_scratch_.bids;
-                view_asks = &view_scratch_.asks;
+            const auto* view = EffectiveView(cfg, component, state.impact[ci]);
+            if (view == nullptr) {
+                continue;
             }
             ComponentSend& send = state.send[ci];
-
-            if (!send.has_sent) {
-                SlotBookUpdateView& patch = take_patch();
-                patch.component_id = component.component_id();
-                patch.kind = BookPatchKind::Keyframe;
-                patch.bids = *view_bids;
-                patch.asks = *view_asks;
-                send.last_bids = *view_bids;
-                send.last_asks = *view_asks;
-                send.has_sent = true;
-            } else {
-                DiffBooksInto(send.last_bids, send.last_asks, *view_bids, *view_asks,
+            bool keyframe = send.last_source_ts_ns == 0 ||
+                            (source_snapshot_keyframes_ && view->ts_ns != send.last_source_ts_ns);
+            if (!keyframe) {
+                DiffBooksInto(send.last_bids, send.last_asks, view->bids, view->asks,
                               component.tick_size(), diff_scratch_);
-                if (!diff_scratch_.empty()) {
-                    SlotBookUpdateView& patch = take_patch();
-                    patch.component_id = component.component_id();
-                    // One kind for both sides. A side longer than the book limit
-                    // is replaced by the full view, not a 128-row diff.
-                    if (diff_scratch_.bids.size() > kMaxLevelsPerSide ||
-                        diff_scratch_.asks.size() > kMaxLevelsPerSide) {
-                        patch.kind = BookPatchKind::Keyframe;
-                        patch.bids = *view_bids;
-                        patch.asks = *view_asks;
-                    } else {
-                        patch.kind = BookPatchKind::Diff;
-                        patch.bids = diff_scratch_.bids;
-                        patch.asks = diff_scratch_.asks;
-                    }
-                    send.last_bids = *view_bids;
-                    send.last_asks = *view_asks;
+                if (diff_scratch_.empty()) {
+                    continue;
                 }
+                // A long diff can only arise when the source changed. Impact alone
+                // only changes quantities/removes levels within the same 64 prices.
+                keyframe = diff_scratch_.bids.size() > kMaxLevelsPerSide ||
+                           diff_scratch_.asks.size() > kMaxLevelsPerSide;
             }
+            SlotBookUpdateView& patch = take_patch();
+            patch.component_id = component.component_id();
+            patch.kind = keyframe ? BookPatchKind::Keyframe : BookPatchKind::Diff;
+            patch.bids = keyframe ? view->bids : diff_scratch_.bids;
+            patch.asks = keyframe ? view->asks : diff_scratch_.asks;
+            send.last_bids = view->bids;
+            send.last_asks = view->asks;
+            send.last_source_ts_ns = view->ts_ns;
         }
         slot_tick.n_books = static_cast<std::uint32_t>(book_n);
         for (std::size_t i = book_n; i < slot_tick.books.size(); ++i) {

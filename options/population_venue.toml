@@ -4,3 +4,7 @@
 
 uds_path = "/tmp/cmf-population.sock"
 drain_timeout_ms = 60000
+
+# Emit a Keyframe for every newly visible source snapshot, even if unchanged.
+# Applies to all clients of this venue. See docs/POPULATION_TZ.md §8.3.
+source_snapshot_keyframes = false

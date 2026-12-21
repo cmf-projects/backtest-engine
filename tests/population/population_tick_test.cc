@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
@@ -53,6 +54,153 @@ std::vector<Level> BidLadder(long long top_ticks, int n, std::uint64_t qty) {
 }
 
 }  // namespace
+
+TEST(PopulationTick, CountedEntryFiresOnEleventhSourceSnapshotIncludingRepeatedBbo) {
+    for (const bool enabled : {false, true}) {
+        std::vector<SnapshotEvent> events;
+        for (std::uint64_t row = 1; row <= 12; ++row) {
+            events.push_back(Ev(row, row * 100, {{100.0, 10}}, {{101.0, 5}}));
+        }
+        Population pop("C1", 0.01, std::make_unique<FakeTape>(std::move(events)), OneSlot());
+        if (enabled) pop.SetSourceSnapshotKeyframes(true);
+        pop.Start();
+        unsigned updates = 0;
+        std::uint64_t entry = 0;
+        do {
+            const auto& tick = pop.MakeTick();
+            auto count = [&](const auto& book) {
+                EXPECT_EQ(book.kind, BookPatchKind::Keyframe);
+                if (++updates == 11) entry = tick.pop_ts_ns;
+            };
+            for (const auto& book : tick.books) count(book);
+            const auto& slot = tick.slots[0];
+            for (std::size_t i = 0; i < slot.n_books; ++i) count(slot.books[i]);
+        } while (pop.Advance());
+        EXPECT_EQ(updates, enabled ? 12u : 1u);
+        EXPECT_EQ(entry, enabled ? 1100u : 0u);
+    }
+}
+
+TEST(PopulationTick, SourceKeyframesDistinguishImpactAndRecoveryFromSnapshots) {
+    auto tape = std::make_unique<FakeTape>(std::vector<SnapshotEvent>{
+        Ev(1, 100, {{100.0, 10}}, {{101.0, 5}}),
+        Ev(2, 400, {{100.0, 10}}, {{101.0, 5}}),
+    });
+    Population pop("C1", 0.01, std::move(tape),
+                   {SlotConfig{.slot_id = 1, .delta_ns = 10, .impact_lambda = 1.0}});
+    pop.SetStepNs(100);
+    pop.SetSourceSnapshotKeyframes(true);
+    pop.Start();
+    const auto seed = pop.MakeTick();
+    ASSERT_EQ(seed.books.size(), 1u);
+    EXPECT_EQ(seed.books[0].kind, BookPatchKind::Keyframe);
+    EXPECT_EQ(seed.slots[0].n_books, 0u);
+
+    OrderBatch batch;
+    batch.orders.push_back(NewOrder{1, 1, "C1", Side::Buy, 101.0, 2, TimeInForce::Day});
+    ASSERT_FALSE(pop.Submit(batch).HasFailure());
+    ASSERT_TRUE(pop.Advance());
+    const auto arrival = pop.MakeTick();
+    EXPECT_EQ(arrival.pop_ts_ns, 110u);
+    ASSERT_EQ(arrival.slots[0].trades.size(), 1u);
+    ASSERT_EQ(arrival.slots[0].n_books, 1u);
+    EXPECT_EQ(arrival.slots[0].books[0].kind, BookPatchKind::Diff);
+    ASSERT_EQ(arrival.slots[0].books[0].asks.size(), 1u);
+    EXPECT_EQ(arrival.slots[0].books[0].asks[0].qty, 3u);
+
+    ASSERT_TRUE(pop.Advance());
+    const auto recovery = pop.MakeTick();
+    EXPECT_EQ(recovery.pop_ts_ns, 200u);
+    ASSERT_EQ(recovery.slots[0].n_books, 1u);
+    EXPECT_EQ(recovery.slots[0].books[0].kind, BookPatchKind::Diff);
+    ASSERT_EQ(recovery.slots[0].books[0].asks.size(), 1u);
+    EXPECT_EQ(recovery.slots[0].books[0].asks[0].qty, 5u);
+    ASSERT_TRUE(pop.Advance());
+    EXPECT_EQ(pop.MakeTick().slots[0].n_books, 0u);  // Quiet grid tick.
+    ASSERT_TRUE(pop.Advance());
+    const auto repeated = pop.MakeTick();
+    EXPECT_EQ(repeated.pop_ts_ns, 400u);
+    ASSERT_EQ(repeated.slots[0].n_books, 1u);
+    EXPECT_EQ(repeated.slots[0].books[0].kind, BookPatchKind::Keyframe);
+    EXPECT_EQ(pop.MakeTick().slots[0].n_books, 0u);
+}
+
+TEST(PopulationTick, SourceKeyframesTrackEachLagAndComponentInJournal) {
+    Population pop({SlotConfig{.slot_id = 1, .delta_ns = 1},
+                    SlotConfig{.slot_id = 2, .md_lag_ns = 50, .delta_ns = 1}});
+    pop.SetSourceSnapshotKeyframes(true);
+    pop.Observe("C1", 0.01, Ev(1, 100, {{100.0, 10}}, {{101.0, 5}}));
+    pop.StartAt(100);
+    const auto first = pop.MakeTick();
+    ASSERT_EQ(first.slots[0].n_books, 1u);
+    EXPECT_EQ(first.slots[1].n_books, 0u);
+
+    pop.Observe("C1", 0.01, Ev(2, 150, {{100.0, 10}}, {{101.0, 5}}));
+    pop.AdvanceTo(150);
+    const auto second = pop.MakeTick();
+    for (const auto& slot : second.slots) {
+        ASSERT_EQ(slot.n_books, 1u);
+        EXPECT_EQ(slot.books[0].kind, BookPatchKind::Keyframe);
+        EXPECT_EQ(slot.books[0].component_id, "C1");
+    }
+
+    pop.Observe("C2", 0.01, Ev(3, 200, {{200.0, 1}}, {{201.0, 2}}));
+    pop.AdvanceTo(200);
+    const auto third = pop.MakeTick();
+    ASSERT_EQ(third.slots[0].n_books, 1u);
+    EXPECT_EQ(third.slots[0].books[0].component_id, "C2");
+    ASSERT_EQ(third.slots[1].n_books, 1u);
+    EXPECT_EQ(third.slots[1].books[0].component_id, "C1");
+    EXPECT_EQ(third.slots[1].books[0].kind, BookPatchKind::Keyframe);
+}
+
+TEST(PopulationTick, SourceKeyframesUseLatestVisibleSnapshotOnGrid) {
+    auto tape = std::make_unique<FakeTape>(std::vector<SnapshotEvent>{
+        Ev(1, 100, {{100.0, 10}}, {{101.0, 5}}),
+        Ev(2, 120, {{100.0, 8}}, {{101.0, 5}}),
+        Ev(3, 140, {{100.0, 7}}, {{101.0, 5}}),
+        Ev(4, 180, {{100.0, 1}}, {{101.0, 5}}),
+    });
+    Population pop("C1", 0.01, std::move(tape),
+                   {SlotConfig{.slot_id = 1, .md_lag_ns = 50, .delta_ns = 1}});
+    pop.SetStepNs(100);
+    pop.SetSourceSnapshotKeyframes(true);
+    pop.Start();
+    EXPECT_TRUE(pop.MakeTick().books.empty());
+    ASSERT_TRUE(pop.Advance());
+    const auto visible = pop.MakeTick();
+    EXPECT_EQ(visible.pop_ts_ns, 200u);
+    ASSERT_EQ(visible.books.size(), 1u);
+    EXPECT_EQ(visible.books[0].kind, BookPatchKind::Keyframe);
+    ASSERT_EQ(visible.books[0].bids.size(), 1u);
+    EXPECT_EQ(visible.books[0].bids[0].qty, 7u);  // 140 visible, 180 still hidden.
+    EXPECT_FALSE(pop.Advance());  // No extra ticks to drain lagged books.
+}
+
+TEST(PopulationTick, LaggedSnapshotStaysInItsSourceSession) {
+    constexpr std::uint64_t second = 1'000'000'000;
+    const auto visible_ticks = [&](std::initializer_list<std::uint64_t> times) {
+        std::vector<SnapshotEvent> events;
+        for (const auto t : times) {
+            events.push_back(Ev(events.size() + 1, t * second, {{100.0, 1}}, {{101.0, 1}}));
+        }
+        Population pop("C1", 0.01, std::make_unique<FakeTape>(std::move(events)),
+                       {SlotConfig{.slot_id = 1, .md_lag_ns = 20 * second, .delta_ns = 1}});
+        pop.SetSourceSnapshotKeyframes(true);
+        pop.Start();
+        std::vector<std::uint64_t> updates;
+        do {
+            const auto& tick = pop.MakeTick();
+            if (!tick.books.empty() || tick.slots[0].n_books != 0) {
+                updates.push_back(tick.pop_ts_ns / second);
+            }
+        } while (pop.Advance());
+        return updates;
+    };
+    EXPECT_EQ(visible_ticks({100, 130, 150, 300}), (std::vector<std::uint64_t>{130, 150, 300}));
+    EXPECT_EQ(visible_ticks({100, 130, 150}), (std::vector<std::uint64_t>{130, 150}));
+    EXPECT_TRUE(visible_ticks({300}).empty());  // No pending 150s snapshot in a new session.
+}
 
 TEST(PopulationTick, LagHidesBookSoFirstTickIsNotShared) {
     auto tape = std::make_unique<FakeTape>(std::vector<SnapshotEvent>{

@@ -96,7 +96,19 @@ TOML configs for entrypoints live under `options/`:
 
 | File | Who | Main knobs |
 | --- | --- | --- |
-| `options/population_venue.toml` | `population_venue` | `uds_path`, `drain_timeout_ms` |
+| `options/population_venue.toml` | `population_venue` | `uds_path`, `drain_timeout_ms`, `source_snapshot_keyframes` |
+
+Set `source_snapshot_keyframes = true` to count newly visible snapshots,
+including repeated quotes. Count shared and per-slot keyframes for the target
+component before client-side deduplication. Impact-only changes use diffs.
+This setting applies to every session on the venue and defaults to `false`.
+When enabled, successful `OpenAck.message` carries `source_snapshot_keyframes=true`.
+For checkpoint replay, use a client that checks this flag and refreshes
+unchanged quotes on the first new keyframe after resume.
+With a positive `md_lag_ns`, a new session loses snapshots that were still
+hidden by the lag at the segment boundary. Quote ages can therefore differ
+from a continuous run even with the same keyframe setting.
+See [snapshot counting and aggregation limits](docs/POPULATION_TZ.md#подсчёт-наблюдений-рынка).
 
 ## Dataset
 

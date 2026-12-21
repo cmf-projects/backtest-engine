@@ -232,7 +232,7 @@ TEST(PopulationSession, BadStepNsIsFatal) {
     ExpectOpenRejected("pop-step", std::move(open), "step_ns");
 }
 
-TEST(PopulationSession, OpenTickAdvanceEndWithPopulation) {
+static void CheckPopulationReplay(bool source_keyframes) {
     const std::string path = TempSockPath();
     auto listener = UdsListener::Bind(path);
     QueueRegistry registry;
@@ -242,7 +242,8 @@ TEST(PopulationSession, OpenTickAdvanceEndWithPopulation) {
 
     auto events = std::vector<SnapshotEvent>{
         Ev(1, 100, {{100.0, 10}}, {{101.0, 5}}),
-        Ev(2, 200, {{100.0, 8}}, {{101.0, 5}}),
+        Ev(2, 150, {{100.0, 10}}, {{101.0, 5}}),
+        Ev(3, 200, {{100.0, 8}}, {{101.0, 5}}),
     };
 
     std::thread server([&] {
@@ -254,7 +255,9 @@ TEST(PopulationSession, OpenTickAdvanceEndWithPopulation) {
         if (ServeCreateQueues(conn, registry).status != AckStatus::Ok) {
             return;
         }
-        PopulationSession session(conn, registry, MakeCfg("pop-n", std::move(events)));
+        auto cfg = MakeCfg("pop-n", std::move(events));
+        cfg.source_snapshot_keyframes = source_keyframes;
+        PopulationSession session(conn, registry, std::move(cfg));
         status = session.Run();
     });
 
@@ -287,6 +290,7 @@ TEST(PopulationSession, OpenTickAdvanceEndWithPopulation) {
             return;
         }
 
+        EXPECT_EQ(open_ack.message, source_keyframes ? "source_snapshot_keyframes=true" : "");
         if (!RecvMessage(out, type, payload) || type != BusMsgType::Tick) {
             return;
         }
@@ -299,7 +303,23 @@ TEST(PopulationSession, OpenTickAdvanceEndWithPopulation) {
         EXPECT_EQ(tick.books[0].component_id, "SPOT");
         EXPECT_FALSE(tick.books[0].bids.empty());
 
-        // Advance to second event → another Tick.
+        // Only the opt-in mode sends a book for an unchanged snapshot.
+        ASSERT_TRUE(in.TrySend(BusMsgType::Advance, EncodeBusAdvance()));
+        ASSERT_TRUE(RecvMessage(out, type, payload));
+        ASSERT_EQ(type, BusMsgType::Tick);
+        ASSERT_TRUE(DecodeBusTick(payload.data(), payload.size(), tick));
+        EXPECT_EQ(tick.pop_ts_ns, 150u);
+        EXPECT_EQ(tick.n_books, 0u);
+        ASSERT_EQ(tick.slots[0].n_books, source_keyframes ? 1u : 0u);
+        if (source_keyframes) {
+            const auto& book = tick.slots[0].books[0];
+            EXPECT_EQ(book.kind, transport::BusBookPatchKind::Keyframe);
+            EXPECT_EQ(book.component_id, "SPOT");
+            ASSERT_EQ(book.bids.size(), 1u);
+            EXPECT_EQ(book.bids[0].qty, 10u);
+        }
+
+        // A changed snapshot carries the same marker in source mode.
         if (!in.TrySend(BusMsgType::Advance, EncodeBusAdvance())) {
             return;
         }
@@ -309,6 +329,9 @@ TEST(PopulationSession, OpenTickAdvanceEndWithPopulation) {
         if (!DecodeBusTick(payload.data(), payload.size(), tick) || tick.pop_ts_ns != 200u) {
             return;
         }
+        ASSERT_EQ(tick.slots[0].n_books, 1u);
+        EXPECT_EQ(tick.slots[0].books[0].kind, source_keyframes
+            ? transport::BusBookPatchKind::Keyframe : transport::BusBookPatchKind::Diff);
 
         // Advance past EOF → End.
         if (!in.TrySend(BusMsgType::Advance, EncodeBusAdvance())) {
@@ -331,6 +354,14 @@ TEST(PopulationSession, OpenTickAdvanceEndWithPopulation) {
     EXPECT_EQ(status, FinishSessionStatus::ClosedByClient);
     EXPECT_EQ(ended.status, SessionEndStatus::Ok);
     EXPECT_EQ(registry.size(), 0u);
+}
+
+TEST(PopulationSession, OpenTickAdvanceEndWithPopulation) {
+    CheckPopulationReplay(false);
+}
+
+TEST(PopulationSession, SourceKeyframesIncludeRepeatedSnapshotsOnWire) {
+    CheckPopulationReplay(true);
 }
 
 TEST(PopulationSession, SubmitOrderThenAdvance) {
@@ -1133,21 +1164,13 @@ TEST(PopulationSession, TruncatedOrderBatchIsFatal) {
     EXPECT_EQ(registry.size(), 0u);
 }
 
-TEST(PopulationSession, DuplicateTimestampOnAdvanceIsFatal) {
-    // Repeated ts_ns throws from the tape on Advance. The session reports it
-    // and ends this population; it must not abort the process.
+static SessionEnded ExpectFatalOnAdvance(const BusOpen& open, SessionConfig cfg) {
     const std::string path = TempSockPath();
     auto listener = UdsListener::Bind(path);
     QueueRegistry registry;
 
     FinishSessionStatus status = FinishSessionStatus::Failed;
     SessionEnded ended;
-
-    auto events = std::vector<SnapshotEvent>{
-        Ev(1, 100, {{100.0, 10}}, {{101.0, 5}}),
-        Ev(2, 200, {{100.0, 10}}, {{101.0, 5}}),
-        Ev(3, 200, {{100.01, 10}}, {{101.0, 5}}),
-    };
 
     std::thread server([&] {
         const int raw = listener.AcceptTimeout(5000);
@@ -1158,7 +1181,7 @@ TEST(PopulationSession, DuplicateTimestampOnAdvanceIsFatal) {
         if (ServeCreateQueues(conn, registry).status != AckStatus::Ok) {
             return;
         }
-        PopulationSession session(conn, registry, MakeCfg("pop-dup", std::move(events)));
+        PopulationSession session(conn, registry, std::move(cfg));
         status = session.Run();
     });
 
@@ -1168,7 +1191,7 @@ TEST(PopulationSession, DuplicateTimestampOnAdvanceIsFatal) {
             return;
         }
         UdsConn conn(raw);
-        const auto ack = RequestCreateQueues(conn, CreateQueues{.population_id = "pop-dup"});
+        const auto ack = RequestCreateQueues(conn, CreateQueues{.population_id = open.population_id});
         if (ack.status != AckStatus::Ok) {
             return;
         }
@@ -1176,7 +1199,7 @@ TEST(PopulationSession, DuplicateTimestampOnAdvanceIsFatal) {
         SpscBus out(registry.FindOut(ack.out_queue));
         SpscBus in(registry.FindIn(ack.in_queue));
 
-        if (!in.TrySend(BusMsgType::Open, EncodeBusOpen(MakeTestOpen("pop-dup", 1)))) {
+        if (!in.TrySend(BusMsgType::Open, EncodeBusOpen(open))) {
             return;
         }
 
@@ -1203,7 +1226,8 @@ TEST(PopulationSession, DuplicateTimestampOnAdvanceIsFatal) {
         EXPECT_FALSE(err.message.empty());
 
         ASSERT_TRUE(WaitSessionEnded(conn, ended));
-        EXPECT_FALSE(ended.message.empty());
+        EXPECT_EQ(ended.reason_code, err.code);
+        EXPECT_EQ(ended.message, err.message);
         (void)in.TrySend(BusMsgType::Close, EncodeBusClose());
     });
 
@@ -1213,6 +1237,47 @@ TEST(PopulationSession, DuplicateTimestampOnAdvanceIsFatal) {
     EXPECT_EQ(status, FinishSessionStatus::ClosedByClient);
     EXPECT_EQ(ended.status, SessionEndStatus::Fatal);
     EXPECT_EQ(registry.size(), 0u);
+    return ended;
+}
+
+TEST(PopulationSession, DuplicateTimestampOnAdvanceIsFatal) {
+    // A tape error ends only the affected population.
+    auto cfg = MakeCfg("pop-dup", {
+        Ev(1, 100, {{100.0, 10}}, {{101.0, 5}}),
+        Ev(2, 200, {{100.0, 10}}, {{101.0, 5}}),
+        Ev(3, 200, {{100.01, 10}}, {{101.0, 5}}),
+    });
+    ExpectFatalOnAdvance(MakeTestOpen("pop-dup", 1), std::move(cfg));
+}
+
+TEST(PopulationSession, OversizeRepeatedKeyframesReportBusLimit) {
+    // The shared seed fits, but the next tick repeats 96 deep books across 32 slots.
+    auto open = MakeTestOpen("pop-large", 32);
+    const auto component = open.components.front();
+    for (int i = 1; i < 96; ++i) {
+        open.components.push_back(component);
+        open.components.back().component_id += std::to_string(i);
+    }
+    SessionConfig cfg;
+    cfg.population_id = open.population_id;
+    cfg.drain_timeout_ms = 2'000;
+    cfg.source_snapshot_keyframes = true;
+    cfg.make_tape = [](const BusComponent&) {
+        std::vector<Level> bids, asks;
+        for (int i = 0; i < 64; ++i) {
+            bids.push_back({100.0 - i * 0.01, 10});
+            asks.push_back({101.0 + i * 0.01, 10});
+        }
+        return std::make_unique<FakeTape>(
+            std::vector{Ev(1, 100, bids, asks), Ev(2, 200, bids, asks)});
+    };
+    const auto ended = ExpectFatalOnAdvance(open, std::move(cfg));
+    EXPECT_EQ(ended.reason_code, ErrorCode::Internal);
+    const std::string prefix = "Tick size ";
+    ASSERT_TRUE(ended.message.starts_with(prefix));
+    EXPECT_GT(std::stoull(ended.message.substr(prefix.size())), transport::kMaxLogicalBusBytes);
+    EXPECT_TRUE(ended.message.ends_with("bus limit " +
+                                      std::to_string(transport::kMaxLogicalBusBytes) + " bytes"));
 }
 
 TEST(PopulationSession, FullRingTimeoutIsFatal) {

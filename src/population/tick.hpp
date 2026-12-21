@@ -16,6 +16,8 @@ namespace population {
 //   when every slot still sees that same snap.
 // - Later ticks: per-slot Diff of the slot's own view against the book it
 //   was seeded with. A side longer than 64 rows is a per-slot Keyframe.
+// - With source_snapshot_keyframes, every newly visible source snapshot
+//   produces a Keyframe. Only changes to the same source view use Diff.
 
 enum class BookPatchKind {
     Keyframe,

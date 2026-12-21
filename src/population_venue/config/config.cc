@@ -40,6 +40,13 @@ namespace {
 }
 
 void ApplyToml(const toml::table& table, Config& cfg) {
+    if (const auto* setting = table.get("source_snapshot_keyframes")) {
+        const auto* enabled = setting->as_boolean();
+        if (!enabled) {
+            throw std::runtime_error("toml: source_snapshot_keyframes must be a boolean");
+        }
+        cfg.source_snapshot_keyframes = enabled->get();
+    }
     if (const auto* uds = table["uds_path"].as_string()) {
         cfg.uds_path = uds->get();
     }
