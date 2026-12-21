@@ -2,6 +2,7 @@
 
 #include "population/impact.hpp"
 #include "population/order.hpp"
+#include "population/slot.hpp"
 #include "population/types.hpp"
 
 #include <cstdint>
@@ -37,9 +38,11 @@ public:
     // Only orders with matching `component_id` are considered.
     // Appends fills/cancels into `trades`. Fills update `impact` when non-null.
     // Without a new component snapshot, only arrivals/cancels are processed.
+    // Retains the current file book in previous if orders remain resting.
     void MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids, std::vector<Level>& asks,
                   double tick_size, ImpactState* impact, const std::string& component_id,
-                  std::vector<Trade>& trades, bool match_resting);
+                  std::vector<Trade>& trades, SnapshotEvent& previous,
+                  const SnapshotEvent& current, PassiveFillModel model);
 
     [[nodiscard]] std::size_t LiveCount() const;
     [[nodiscard]] const std::vector<WorkingOrder>& orders() const noexcept { return orders_; }
@@ -50,6 +53,9 @@ private:
     void Reap();
 
     std::vector<WorkingOrder> orders_;
+    // Reused per component. Only built when a resting order needs that side.
+    std::vector<Level> passive_bids_;
+    std::vector<Level> passive_asks_;
     std::uint64_t last_accepted_oid_ = 0;
 };
 

@@ -44,6 +44,8 @@ public:
 private:
     friend class Population;
 
+    void SetSnapshot(const SnapshotEvent& snap);
+
     std::string component_id_;
     std::size_t index_ = 0;
     double tick_size_ = 0.0;
@@ -128,7 +130,7 @@ private:
         std::vector<Level> last_asks;
 
         // Unlagged observation for matching, independent of the client view.
-        std::optional<std::uint64_t> last_match_ts_ns;
+        SnapshotEvent previous_match;
     };
 
     // Parallel to slots_. send and impact are sized to components_.

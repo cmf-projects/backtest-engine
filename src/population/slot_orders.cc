@@ -98,7 +98,12 @@ void SlotOrders::CancelComponent(const std::string& component_id, std::vector<Tr
 void SlotOrders::MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids,
                           std::vector<Level>& asks, double tick_size, ImpactState* impact,
                           const std::string& component_id, std::vector<Trade>& trades,
-                          bool match_resting) {
+                          SnapshotEvent& previous, const SnapshotEvent& current,
+                          PassiveFillModel model) {
+    const bool new_snapshot = previous.ts_ns != current.ts_ns;
+    bool has_resting = false;
+    bool bids_ready = false;
+    bool asks_ready = false;
     for (WorkingOrder& working : orders_) {
         if (working.leaves == 0 || working.component_id != component_id) {
             continue;
@@ -114,7 +119,7 @@ void SlotOrders::MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids,
         }
         // An arrival-only tick is not another market observation. Do not refill
         // resting orders from an unchanged snapshot (including another symbol's tick).
-        if (working.rested && !match_resting) {
+        if (working.rested && !new_snapshot) {
             if (working.cancel_effective_ts_ns != 0 &&
                 working.cancel_effective_ts_ns <= pop_ts_ns) {
                 PushCancel(working, trades);
@@ -139,9 +144,20 @@ void SlotOrders::MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids,
         }
 
         const bool passive = working.rested;
+        std::vector<Level>* budget = nullptr;
+        if (passive && model == PassiveFillModel::VisibleIncrease) {
+            const bool buy = working.side == Side::Buy;
+            budget = buy ? &passive_asks_ : &passive_bids_;
+            bool& ready = buy ? asks_ready : bids_ready;
+            if (!ready) {
+                VisibleIncreases(buy ? previous.asks : previous.bids,
+                                 buy ? current.asks : current.bids, !buy, tick_size, *budget);
+                ready = true;
+            }
+        }
         const std::size_t trades_before = trades.size();
-        MatchOne(working, opposite, tick_size, trades, passive);
-        // A resting fill does not take file liquidity. The new book is what remains.
+        MatchOne(working, opposite, tick_size, trades, budget);
+        // Passive fills consume this event's budget, not future file liquidity.
         if (impact != nullptr && !passive) {
             for (std::size_t i = trades_before; i < trades.size(); ++i) {
                 if (trades[i].exec_type != ExecType::Fill) {
@@ -151,10 +167,6 @@ void SlotOrders::MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids,
                                trades[i].qty, pop_ts_ns);
             }
         }
-        if (working.leaves > 0) {
-            working.rested = true;
-        }
-
         if (working.tif == TimeInForce::Ioc && working.leaves > 0) {
             PushCancel(working, trades);
         }
@@ -163,8 +175,21 @@ void SlotOrders::MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids,
             working.cancel_effective_ts_ns <= pop_ts_ns) {
             PushCancel(working, trades);
         }
+        if (working.leaves > 0) {
+            working.rested = true;
+            has_resting = true;
+        }
     }
 
+    // Save the baseline only after all orders have shared this observation.
+    // An order resting for the first time also needs a baseline for the next tick.
+    if (new_snapshot && has_resting) {
+        previous.ts_ns = current.ts_ns;
+        if (model == PassiveFillModel::VisibleIncrease) {
+            previous.bids = current.bids;
+            previous.asks = current.asks;
+        }
+    }
     Reap();
 }
 
