@@ -115,14 +115,25 @@ FinishSessionStatus PopulationSession::FinishFatal(ErrorCode reason, std::string
                          cfg_.drain_timeout_ms, close_already_seen, cfg_.shutdown);
 }
 
-PopulationSession::Step PopulationSession::SendTickFromPopulation() {
+bool PopulationSession::MarketExhausted() const {
+    if (pop_->HasPendingCommonTick()) {
+        return false;
+    }
+    return journals_.empty()
+        ? pop_->TapeExhausted()
+        : std::none_of(journals_.begin(), journals_.end(),
+                       [](const JournalHead& head) { return head.ok; });
+}
+
+PopulationSession::Step PopulationSession::SendTickFromPopulation(bool market_drain) {
     if (pop_ == nullptr) {
         return FinishFatal(ErrorCode::Internal, "no population", false);
     }
 #if CMF_HOT_LOG
     const auto t0 = std::chrono::steady_clock::now();
 #endif
-    ToBusTickInto(pop_->MakeTick(), tick_buf_, tick_sizes_);
+    ToBusTickInto(pop_->MakeTick(), tick_buf_, tick_sizes_, slot_observations_);
+    tick_buf_.market_drain = market_drain;
 #if CMF_HOT_LOG
     const auto t1 = std::chrono::steady_clock::now();
 #endif
@@ -193,6 +204,7 @@ PopulationSession::Step PopulationSession::OnOpen(const std::vector<std::uint8_t
         return FinishFatal(ErrorCode::Internal, why.empty() ? "bad Open" : why, false);
     }
     try {
+        slot_observations_ = open.slot_observations;
         tick_sizes_.clear();
         std::vector<population::ComponentSpec> specs;
         specs.reserve(open.components.size());
@@ -290,7 +302,7 @@ PopulationSession::Step PopulationSession::OnOpen(const std::vector<std::uint8_t
     if (!SendOut(BusMsgType::OpenAck, encode_buf_)) {
         return FinishFatal(ErrorCode::Internal, "OpenAck send failed", false);
     }
-    return SendTickFromPopulation();
+    return SendTickFromPopulation(false);
 }
 
 PopulationSession::Step PopulationSession::OnOrders(const std::vector<std::uint8_t>& payload) {
@@ -320,12 +332,8 @@ PopulationSession::Step PopulationSession::OnOrders(const std::vector<std::uint8
               order_batch_buf_.cancels.size());
 #endif
     auto ack = MakeOrdersAckOk();
-    const bool input_exhausted = journals_.empty()
-        ? pop_->TapeExhausted()
-        : std::none_of(journals_.begin(), journals_.end(),
-                       [](const JournalHead& head) { return head.ok; });
-    if (input_exhausted && !pop_->HasPendingCommonTick()) {
-        ack.message = kMarketEof;
+    if (MarketExhausted()) {
+        ack.message = kMarketEofMessage;
     }
     EncodeBusOrdersAckInto(ack, encode_buf_);
     if (!SendOut(BusMsgType::OrdersAck, encode_buf_)) {
@@ -410,6 +418,9 @@ PopulationSession::Step PopulationSession::OnAdvance(const std::vector<std::uint
 #if CMF_HOT_LOG
     const auto t0 = std::chrono::steady_clock::now();
 #endif
+    // Check before advancing. The final common tick still accepts orders,
+    // even when advancing to it consumes the last input row.
+    const bool market_drain = slot_observations_ && MarketExhausted();
     const bool stepped = journals_.empty() ? pop_->Advance() : AdvanceJournals();
     if (!stepped) {
         EncodeBusEndInto(encode_buf_);
@@ -418,7 +429,7 @@ PopulationSession::Step PopulationSession::OnAdvance(const std::vector<std::uint
         }
         return FinishOk(ErrorCode::Unspecified, "tape end", false);
     }
-    const Step step = SendTickFromPopulation();
+    const Step step = SendTickFromPopulation(market_drain);
 #if CMF_HOT_LOG
     const auto t1 = std::chrono::steady_clock::now();
     static std::uint64_t adv_ns = 0;

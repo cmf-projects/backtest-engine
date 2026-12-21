@@ -3,6 +3,7 @@
 
 #include "session.hpp"
 
+#include "transport/bus_messages.hpp"
 #include "transport/control.hpp"
 #include "transport/shm_queue.hpp"
 #include "transport/uds_control.hpp"
@@ -50,6 +51,7 @@ int Run(const Config& cfg) {
         }
         PopHandle pop;
         pop.population_id = id;
+        pop.slot_observations = ack.message == transport::kSlotObservations;
         pop.out_name = ack.out_queue;
         pop.in_name = ack.in_queue;
         pop.out_map = std::move(*out_map);

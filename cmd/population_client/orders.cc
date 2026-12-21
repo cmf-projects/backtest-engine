@@ -131,6 +131,9 @@ void MakeTakeBatch(const transport::BusTick& tick, int tick_n, int order_every,
     RememberTick(tick, memory);
     batch.orders.clear();
     batch.cancels.clear();
+    if (tick.market_drain || (!tick.slots.empty() && !tick.slots.front().observe)) {
+        return;
+    }
     if (order_every < 1 || tick_n % order_every != 0 || memory.empty()) {
         return;
     }

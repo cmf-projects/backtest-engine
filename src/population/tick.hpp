@@ -45,6 +45,7 @@ struct SlotTickView {
     std::uint32_t n_books = 0;
     std::vector<SlotBookUpdateView> books;
     std::vector<Trade> trades;  // fills/cancels from due match at this pop_ts
+    bool observe = true;  // run this slot even when a common tick has no patches
 };
 
 struct TickView {
