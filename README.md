@@ -119,7 +119,9 @@ Snapshot JSONL uses one object per line. Spaces and tabs around separators are
 optional. The loader preserves spaces inside symbols and skips blank lines.
 Each row requires unsigned integers `seq` and `ts_ns`. Missing sides are empty.
 Level `qty` must be a nonnegative whole number. Integer notation supports the
-full uint64 range. Whole lot counts below 2^53 may also be written as `10.0`.
+full uint64 range. Whole lot counts below 2^53 may also use decimal or
+exponent notation, such as `10.0` or `1.25e2`. The loader checks the exact
+decimal value and rejects fractional lots even if rounding would hide them.
 For invalid data the loader reports the file, physical line number, and invalid
 field or JSON parse error.
 

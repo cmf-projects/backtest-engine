@@ -6,7 +6,6 @@
 #include <nlohmann/json.hpp>
 
 #include <charconv>
-#include <cmath>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -133,18 +132,61 @@ std::uint64_t UnsignedField(const Json& object, const char* field) {
     return it->get<std::uint64_t>();
 }
 
-std::uint64_t ReadQuantity(const Json& entry) {
-    const auto qty = entry.find("qty");
-    if (qty != entry.end() && qty->is_number_float()) {
-        // Python producers may serialize whole lots as 10.0. Above the safe
-        // integer range require integer notation to avoid rounding a large size.
-        const auto value = qty->get<double>();
-        if (value >= 0 && value < 0x1p53 && std::trunc(value) == value) {
-            return static_cast<std::uint64_t>(value);
+// The JSON lexer already checked the syntax. A decimal denotes a whole
+// number if its exponent shifts every nonzero digit to the left of the point.
+bool IsWholeDecimal(std::string_view token) {
+    const auto e = token.find_first_of("eE");
+    const auto mantissa = token.substr(0, e);
+    if (mantissa.find_first_of("123456789") == std::string_view::npos) {
+        return true;
+    }
+    std::int64_t exponent = 0;
+    if (e != std::string_view::npos) {
+        auto power = token.substr(e + 1);
+        if (power.starts_with('+')) {
+            power.remove_prefix(1);
+        }
+        if (std::from_chars(power.data(), power.data() + power.size(), exponent).ec != std::errc{}) {
+            return false;
         }
     }
-    return UnsignedField(entry, "qty");
+    // The SAX lexer substitutes the current locale's decimal separator.
+    const auto dot = mantissa.find_first_not_of("-0123456789");
+    const std::int64_t fractional = dot == std::string_view::npos ? 0 : mantissa.size() - dot - 1;
+    std::int64_t trailing_zeros = 0;
+    for (auto it = mantissa.rbegin(); it != mantissa.rend(); ++it) {
+        if (*it == '0') {
+            ++trailing_zeros;
+        } else if (*it >= '1' && *it <= '9') {
+            break;
+        }
+    }
+    return exponent >= fractional - trailing_zeros;
 }
+
+// Keep the usual DOM and field diagnostics, but use the SAX token while the
+// original decimal is still available. A rounded double alone loses fractions.
+class SnapshotParser : public nlohmann::detail::json_sax_dom_parser<Json> {
+    using Dom = nlohmann::detail::json_sax_dom_parser<Json>;
+
+public:
+    using Dom::Dom;
+
+    bool key(std::string& name) {
+        quantity_ = name == "qty";
+        return Dom::key(name);
+    }
+
+    bool number_float(double value, const std::string& token) {
+        if (quantity_ && value >= 0 && value < 0x1p53 && IsWholeDecimal(token)) {
+            return Dom::number_unsigned(static_cast<std::uint64_t>(value));
+        }
+        return Dom::number_float(value, token);
+    }
+
+private:
+    bool quantity_ = false;
+};
 
 void ReadLevels(const Json& object, const char* side, std::vector<Level>& levels) {
     levels.clear();
@@ -164,7 +206,7 @@ void ReadLevels(const Json& object, const char* side, std::vector<Level>& levels
             if (price == entry.end() || !price->is_number()) {
                 throw std::runtime_error("price must be a number");
             }
-            levels.push_back({price->get<double>(), ReadQuantity(entry)});
+            levels.push_back({price->get<double>(), UnsignedField(entry, "qty")});
         } catch (const std::runtime_error& e) {
             throw std::runtime_error(std::string(side) + "[" + std::to_string(levels.size()) +
                                      "]." + e.what());
@@ -176,7 +218,9 @@ void ParseSnapshotLineInto(std::string_view line, SnapshotEvent& event) {
     if (TakeSnapshot(line, event)) {
         return;
     }
-    const auto object = Json::parse(line);
+    Json object;
+    SnapshotParser parser(object);
+    Json::sax_parse(line, &parser);
     if (!object.is_object()) {
         throw std::runtime_error("expected a snapshot object");
     }

@@ -104,6 +104,41 @@ TEST_F(JsonlTapeTest, PreservesWholeLotCountsInPythonFloatAndIntegerNotation) {
     }
 }
 
+TEST_F(JsonlTapeTest, PreservesExactWholeLotsWithExponentsAndBoundaryValues) {
+    for (const auto& [token, expected] : {
+             std::pair{"1.25e+2", 125ULL},
+             std::pair{"100.000E-2", 1ULL},
+             std::pair{"0e-400", 0ULL},
+             std::pair{"9007199254740991.0", 9'007'199'254'740'991ULL},
+             std::pair{"18446744073709551615", 18'446'744'073'709'551'615ULL}}) {
+        SCOPED_TRACE(token);
+        std::ofstream(path) << R"({"ts_ns":10,"seq":1,"asks":[{"qty":)" << token
+                            << R"(,"price":1.25}]})";
+        dataset::JsonlTape tape(path);
+        const auto row = tape.Next();
+        ASSERT_TRUE(row);
+        ASSERT_EQ(row->asks.size(), 1u);
+        EXPECT_EQ(row->asks[0].qty, expected);
+        EXPECT_DOUBLE_EQ(row->asks[0].price, 1.25);
+    }
+}
+
+TEST_F(JsonlTapeTest, RejectsFractionalLotsBeforeRounding) {
+    for (const auto* token : {"0.99999999999999999", "1.0000000000000001", "1e-400",
+                              "4503599627370496.5", "10000000000000001e-16",
+                              "18446744073709551616"}) {
+        SCOPED_TRACE(token);
+        std::ofstream(path) << R"({"seq":1,"ts_ns":10,"symbol":"C","bids":[{"price":100,"qty":)"
+                            << token << R"(}],"asks":[]})";
+        try {
+            dataset::JsonlTape tape(path);
+            FAIL() << "Accepted invalid qty " << token;
+        } catch (const std::runtime_error& e) {
+            EXPECT_NE(std::string(e.what()).find("bids[0].qty"), std::string::npos) << e.what();
+        }
+    }
+}
+
 TEST_F(JsonlTapeTest, DiagnosesPhysicalLineAndFieldInsteadOfSilentlyTruncating) {
     for (const auto& [input, field] : {
              std::pair{R"({"ts_ns": 100})", "seq"},
