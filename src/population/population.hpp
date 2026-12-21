@@ -49,7 +49,6 @@ private:
     double tick_size_ = 0.0;
     std::optional<SnapshotEvent> current_;
     TapeWindow window_;
-    bool updated_since_match_ = false;
 };
 
 // Bundle population (1…kMaxComponents): one pop_ts, per-component FileBook/TapeWindow,
@@ -80,7 +79,8 @@ public:
     // Shared scheduler for Tape and externally supplied journal snapshots.
     // Includes in-flight order/cancel arrivals, even after market EOF.
     [[nodiscard]] std::optional<std::uint64_t> NextAdvanceTs(
-        std::optional<std::uint64_t> market_ts) const;
+        std::optional<std::uint64_t> market_ts);
+    [[nodiscard]] bool TapeExhausted() const { return merge_ && !merge_->PeekTs(); }
 
     // -1: market events and order/cancel arrivals.
     // > 0: fixed observation grid plus exact order/cancel arrivals. Arrivals
@@ -121,6 +121,7 @@ public:
 
 private:
     struct ComponentSend {
+        std::optional<std::uint64_t> last_match_ts_ns;
         bool has_sent = false;
         std::vector<Level> last_bids;
         std::vector<Level> last_asks;
@@ -131,6 +132,8 @@ private:
         std::vector<ComponentSend> send;
         std::vector<ImpactState> impact;
         SlotOrders orders;
+        std::optional<std::uint64_t> next_arrival;
+        bool observe = true;
         std::vector<Trade> pending;
     };
 
@@ -183,7 +186,10 @@ private:
     std::uint32_t cancel_stamp_ = 0;
     // -1 follows dataset timestamps. A positive value is an observation grid.
     std::int64_t step_ns_ = -1;
-    std::uint64_t grid_origin_ts_ns_ = 0;
+    // Preserve the next common observation across intervening slot arrivals,
+    // even if they consume the last input row or shorten a session gap.
+    std::optional<std::uint64_t> next_common_ts_;
+    std::optional<std::uint64_t> planned_ts_;
     OrderBatchResult submit_result_;
 };
 

@@ -270,6 +270,14 @@ if(CMF_BUILD_TESTS)
     cmf::population_venue
     GTest::gtest_main)
   gtest_discover_tests(client_tests)
+
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME Client.DrainsOrdersAtEof
+      COMMAND bash tests/client/eof_smoke.sh
+              $<TARGET_FILE:population_venue> $<TARGET_FILE:population_client> "${CMF_LOG_LEVEL}"
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(Client.DrainsOrdersAtEof PROPERTIES TIMEOUT 15)
+  endif()
 endif()
 
 if(MSVC)

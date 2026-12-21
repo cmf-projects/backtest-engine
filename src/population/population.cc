@@ -138,7 +138,6 @@ void Population::StartAt(std::uint64_t ts_ns) {
         throw std::logic_error("population: already started");
     }
     clock_.Start(ts_ns);
-    grid_origin_ts_ns_ = ts_ns;
     started_ = true;
 }
 
@@ -146,10 +145,16 @@ void Population::AdvanceTo(std::uint64_t ts_ns) {
     if (!started_) {
         throw std::logic_error("population: AdvanceTo before Start");
     }
-    if (ts_ns > clock_.pop_ts_ns() && ts_ns - clock_.pop_ts_ns() > kSessionGapNs) {
-        grid_origin_ts_ns_ = ts_ns;
-    }
     clock_.AdvanceTo(ts_ns);
+    // Direct journal AdvanceTo calls without a scheduler plan are common ticks.
+    const bool common = planned_ts_ != ts_ns || next_common_ts_ == ts_ns;
+    for (SlotState& slot : slot_state_) {
+        slot.observe = common || slot.next_arrival == ts_ns;
+    }
+    if (common) {
+        next_common_ts_.reset();
+    }
+    planned_ts_.reset();
     matched_this_pop_ = false;
 }
 
@@ -180,7 +185,6 @@ bool Population::Observe(const std::string& component_id, double tick_size, cons
         component->current_.emplace();
     }
     AssignSnapshot(*component->current_, snap);
-    component->updated_since_match_ = true;
     if (component->window_.empty() || snap.ts_ns > component->window_.head_ts_ns()) {
         component->window_.Append(*component->current_);
     }
@@ -213,6 +217,9 @@ void Population::DropExpired(std::uint64_t now_ns) {
             break;
         }
         if (expiry > 0 && today > expiry) {
+            for (SlotState& slot : slot_state_) {
+                slot.orders.CancelComponent(id, slot.pending);
+            }
             components_.erase(components_.begin() + static_cast<std::ptrdiff_t>(i));
             for (std::size_t j = i; j < components_.size(); ++j) {
                 components_[j].index_ = j;
@@ -347,7 +354,6 @@ void Population::ApplyMergedStep(const MergedStep& step) {
             component->current_->asks.reserve(kMaxLevelsPerSide);
         }
         AssignSnapshot(*component->current_, *snap.snap);
-        component->updated_since_match_ = true;
         component->window_.Append(*component->current_);
     }
 }
@@ -360,7 +366,6 @@ void Population::Start() {
         throw std::runtime_error("population: empty merged tape on Start");
     }
     clock_.Start(step_scratch_.ts_ns);
-    grid_origin_ts_ns_ = step_scratch_.ts_ns;
     ApplyMergedStep(step_scratch_);
     started_ = true;
 }
@@ -419,7 +424,10 @@ void Population::MatchDueIfNeeded() {
 
     for (std::size_t si = 0; si < slots_.size(); ++si) {
         SlotState& state = slot_state_[si];
-        state.pending.clear();
+        // DropExpired may already have queued terminal cancels for this tick.
+        if (!state.observe) {
+            continue;
+        }
         for (std::size_t ci = 0; ci < components_.size(); ++ci) {
             const Component& component = components_[ci];
             if (!component.present()) {
@@ -431,15 +439,14 @@ void Population::MatchDueIfNeeded() {
             impact.Recover(component.current().bids, component.current().asks, pop,
                            component.tick_size());
             impact.ApplyTo(match_bids_scratch_, match_asks_scratch_, component.tick_size());
+            auto& last = state.send[ci].last_match_ts_ns;
             state.orders.MatchDue(pop, match_bids_scratch_, match_asks_scratch_,
                                   component.tick_size(), &impact, component.component_id(),
-                                  state.pending, component.updated_since_match_);
+                                  state.pending, last != component.current().ts_ns);
+            last = component.current().ts_ns;
         }
     }
 
-    for (Component& component : components_) {
-        component.updated_since_match_ = false;
-    }
     last_match_pop_ts_ns_ = pop;
     matched_this_pop_ = true;
 }
@@ -462,6 +469,9 @@ namespace {
 
 bool Population::SeedSharedFirstTick() {
     for (const SlotState& state : slot_state_) {
+        if (!state.observe) {
+            return false;
+        }
         for (std::size_t ci = 0; ci < components_.size(); ++ci) {
             if (state.send[ci].has_sent) {
                 return false;
@@ -567,7 +577,7 @@ const TickView& Population::MakeTick() {
         SlotState& state = slot_state_[si];
         slot_tick.trades.swap(state.pending);
         state.pending.clear();
-        if (shared) {
+        if (shared || !state.observe) {
             slot_tick.n_books = 0;
             continue;
         }
@@ -673,27 +683,28 @@ const TickView& Population::MakeTick() {
 }
 
 std::optional<std::uint64_t> Population::NextAdvanceTs(
-    std::optional<std::uint64_t> market_ts) const {
+    std::optional<std::uint64_t> market_ts) {
     if (!started_) {
         throw std::logic_error("population: NextAdvanceTs before Start");
     }
     const std::uint64_t pop = clock_.pop_ts_ns();
-    std::optional<std::uint64_t> next = market_ts;
-    if (market_ts && step_ns_ > 0 &&
-        !(*market_ts > pop && *market_ts - pop > kSessionGapNs)) {
-        const auto step = static_cast<std::uint64_t>(step_ns_);
-        const auto until_grid = step - (pop - grid_origin_ts_ns_) % step;
-        if (until_grid <= std::numeric_limits<std::uint64_t>::max() - pop) {
-            next = pop + until_grid;
+    if (!next_common_ts_ && market_ts) {
+        next_common_ts_ = market_ts;
+        if (step_ns_ > 0 && *market_ts - pop <= kSessionGapNs) {
+            const auto step = static_cast<std::uint64_t>(step_ns_);
+            if (step <= std::numeric_limits<std::uint64_t>::max() - pop) {
+                next_common_ts_ = pop + step;
+            }
         }
     }
-    for (const SlotState& state : slot_state_) {
-        const auto arrival = state.orders.NextArrivalAfter(pop);
-        if (arrival && (!next || *arrival < *next)) {
-            next = arrival;
+    planned_ts_ = next_common_ts_;
+    for (SlotState& state : slot_state_) {
+        state.next_arrival = state.orders.NextArrivalAfter(pop);
+        if (state.next_arrival && (!planned_ts_ || *state.next_arrival < *planned_ts_)) {
+            planned_ts_ = state.next_arrival;
         }
     }
-    return next;
+    return planned_ts_;
 }
 
 bool Population::Advance() {
