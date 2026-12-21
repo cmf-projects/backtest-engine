@@ -1349,6 +1349,111 @@ TEST(PopulationSession, FullRingTimeoutIsFatal) {
     EXPECT_EQ(registry.size(), 0u);
 }
 
+TEST(PopulationSession, LastCommonAfterForeignOrder) {
+    constexpr std::uint64_t ms = 1'000'000;
+    for (bool journal : {false, true}) {
+        SCOPED_TRACE(journal);
+        for (bool active_b : {false, true}) {
+            SCOPED_TRACE(active_b);
+            auto open = MakeTestOpen("last-common", 2);
+            // The Feather fixture ends two minutes after its first row. In
+            // both runs B's first arrival reads the last row halfway to the grid.
+            const std::uint64_t delay_b = journal ? 120'000 * ms : 5 * ms;
+            const auto grid = 2 * delay_b;
+            const BusPrice crossing{.whole = journal ? 54 : 100};
+            const BusPrice passive{.whole = journal ? 52 : 99};
+            open.step_ns = grid;
+            open.slots[0].delta_ns = ms;
+            open.slots[1].delta_ns = delay_b;
+            if (journal) {
+                open.components[0].sec_code = "*";
+                open.components[0].tick_size = "0.001";
+                open.components[0].dataset_path = std::string(CMF_TESTDATA_DIR) +
+                    "/dataset/bbo_1m/20250101/GLBX-TEST";
+            }
+            const auto path = TempSockPath();
+            auto listener = UdsListener::Bind(path);
+            QueueRegistry registry;
+            std::jthread server([&] {
+                const int raw = listener.AcceptTimeout(5000);
+                ASSERT_GE(raw, 0);
+                UdsConn conn(raw);
+                ASSERT_EQ(ServeCreateQueues(conn, registry).status, AckStatus::Ok);
+                auto cfg = MakeCfg(open.population_id, {
+                    Ev(1, 100 * ms, {{99, 1}}, {{101, 1}}),
+                    Ev(2, 104 * ms, {{99, 1}}, {{100, 1}})});
+                PopulationSession session(conn, registry, std::move(cfg));
+                EXPECT_EQ(session.Run(), FinishSessionStatus::ClosedByClient);
+            });
+
+            const int raw = UdsConnect(path);
+            ASSERT_GE(raw, 0);
+            UdsConn conn(raw);
+            const auto ack = RequestCreateQueues(conn, CreateQueues{.population_id = open.population_id});
+            ASSERT_EQ(ack.status, AckStatus::Ok);
+            SpscBus out(registry.FindOut(ack.out_queue));
+            SpscBus in(registry.FindIn(ack.in_queue));
+            ASSERT_TRUE(in.TrySend(BusMsgType::Open, EncodeBusOpen(open)));
+            BusMsgType type{};
+            std::vector<std::uint8_t> payload;
+            ASSERT_TRUE(RecvMessage(out, type, payload));
+            ASSERT_EQ(type, BusMsgType::OpenAck);
+
+            bool eof = false;
+            std::uint64_t start = 0;
+            std::uint64_t fills_a = 0;
+            int ticks = 0;
+            while (true) {
+                ASSERT_TRUE(RecvMessage(out, type, payload));
+                if (type == BusMsgType::End) break;
+                ASSERT_EQ(type, BusMsgType::Tick);
+                ASSERT_LE(++ticks, 4);
+                BusTick tick;
+                ASSERT_TRUE(DecodeBusTick(payload.data(), payload.size(), tick));
+                ASSERT_EQ(tick.slots.size(), 2u);
+                if (ticks == 1) start = tick.pop_ts_ns;
+                const auto elapsed = tick.pop_ts_ns - start;
+                if (elapsed == grid) {
+                    EXPECT_GT(tick.slots[0].n_books, 0u);
+                }
+                for (const auto& trade : tick.slots[0].trades) {
+                    EXPECT_EQ(elapsed, grid + ms);
+                    EXPECT_EQ(trade.exec_type, transport::BusExecType::Fill);
+                    fills_a += trade.qty;
+                }
+                // Honor the population-wide stop signal as the client does.
+                const bool send_b = active_b && (elapsed == 0 || elapsed == delay_b);
+                if (!eof && (send_b || elapsed == grid)) {
+                    BusOrderBatch batch;
+                    batch.orders.push_back(BusOrder{
+                        .slot_id = send_b ? 2u : 1u,
+                        .client_order_id = elapsed == delay_b ? 2u : 1u,
+                        .component_id = journal ? "SILZ5" : "SPOT",
+                        .side = BusSide::Buy,
+                        .price = send_b ? passive : crossing,
+                        .qty = 1, .tif = BusTimeInForce::Ioc});
+                    ASSERT_TRUE(in.TrySend(BusMsgType::OrderBatch, EncodeBusOrderBatch(batch)));
+                    ASSERT_TRUE(RecvMessage(out, type, payload));
+                    ASSERT_EQ(type, BusMsgType::OrdersAck);
+                    BusOrdersAck response;
+                    ASSERT_TRUE(DecodeBusOrdersAck(payload.data(), payload.size(), response));
+                    ASSERT_EQ(response.status, AckStatus::Ok);
+                    eof = response.message == "market_eof=true";
+                    EXPECT_EQ(eof, elapsed == grid);
+                }
+                ASSERT_TRUE(in.TrySend(BusMsgType::Advance, EncodeBusAdvance()));
+            }
+            EXPECT_EQ(ticks, active_b ? 4 : 3);
+            EXPECT_TRUE(eof);
+            EXPECT_EQ(fills_a, 1u);
+            SessionEnded ended;
+            ASSERT_TRUE(WaitSessionEnded(conn, ended));
+            EXPECT_EQ(ended.status, SessionEndStatus::Ok);
+            ASSERT_TRUE(in.TrySend(BusMsgType::Close, EncodeBusClose()));
+        }
+    }
+}
+
 // Real FeatherJournal -> session scheduler -> wire tick, with no intervening rows.
 TEST(PopulationSession, JournalDeliversArrivalAndCancelBetweenSnapshots) {
     for (const std::int64_t step : {-1LL, 10'000'000LL}) {
