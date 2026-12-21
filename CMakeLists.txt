@@ -249,6 +249,8 @@ if(CMF_BUILD_TESTS)
     tests/dataset/jsonl_tape_test.cc)
   target_link_libraries(dataset_tests PRIVATE
     cmf::dataset
+    Arrow::arrow_shared
+    Threads::Threads
     GTest::gtest_main)
   target_compile_definitions(dataset_tests PRIVATE
     CMF_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata")

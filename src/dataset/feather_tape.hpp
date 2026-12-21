@@ -19,11 +19,9 @@ namespace dataset {
 // Each row is one snapshot. Columns bid_px_00 / ask_px_00 are the best prices.
 // bid_px_01, bid_px_02, … are the deeper L2 levels when the file has them.
 // A side ends at the first missing column or UNDEF price. Each tape yields one
-// `symbol`. The first tape of a directory walks the files once and remembers
-// where every symbol's first row sits. Later tapes of that directory start
-// there. One Feather file keeps a single record batch in memory, shared by
-// every tape of that file. The batch is dropped when a reader moves to the
-// next one. ts_ns = ts_recv.
+// `symbol`. Each reader loads its own delivery metadata and holds at most
+// one open part and its current record batch. Separate readers can replay
+// the same files concurrently. ts_ns = ts_recv.
 //
 // `path` may be:
 //   - a part file (…/part-00000.feather), sidecars read from its directory;
@@ -55,20 +53,6 @@ private:
     };
 
     [[nodiscard]] static std::shared_ptr<const DirMeta> LoadDir(const std::filesystem::path& dir);
-    [[nodiscard]] static std::shared_ptr<const DirMeta> CachedDir(const std::filesystem::path& dir);
-
-    struct RowCursor {
-        std::size_t part = 0;
-        int batch = 0;
-        std::int64_t row = 0;
-        bool found = false;
-    };
-
-    // One forward pass per dataset path. Stops once every listed symbol has a
-    // first row. Symbols with no rows stay found=false.
-    [[nodiscard]] static RowCursor FirstRow(const std::string& key, const std::vector<ListedPart>& parts,
-                                            const std::string& symbol);
-
     static void CollectInto(const std::filesystem::path& dir, std::vector<ListedPart>& out);
     void CollectParts(const std::filesystem::path& dir);
     [[nodiscard]] bool ReadOneInto(population::SnapshotEvent& out);
@@ -77,7 +61,6 @@ private:
     std::string symbol_;
     std::vector<ListedPart> parts_;
     std::unique_ptr<Stream> stream_;
-    double price_scale_ = 1.0;
     std::uint64_t seq_ = 0;
     population::SnapshotEvent pending_;
     bool has_pending_ = false;
