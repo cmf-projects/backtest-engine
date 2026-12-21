@@ -9,6 +9,7 @@
 #include "transport/bus_population_map.hpp"
 #include "transport/log.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -318,7 +319,15 @@ PopulationSession::Step PopulationSession::OnOrders(const std::vector<std::uint8
     LOG_TRACE("submit ok orders={} cancels={}", order_batch_buf_.orders.size(),
               order_batch_buf_.cancels.size());
 #endif
-    EncodeBusOrdersAckInto(MakeOrdersAckOk(), encode_buf_);
+    auto ack = MakeOrdersAckOk();
+    const bool exhausted = journals_.empty()
+        ? pop_->TapeExhausted()
+        : std::none_of(journals_.begin(), journals_.end(),
+                       [](const JournalHead& head) { return head.ok; });
+    if (exhausted) {
+        ack.message = kMarketEof;
+    }
+    EncodeBusOrdersAckInto(ack, encode_buf_);
     if (!SendOut(BusMsgType::OrdersAck, encode_buf_)) {
         return FinishFatal(ErrorCode::Internal, "OrdersAck send failed", false);
     }

@@ -86,6 +86,15 @@ std::optional<std::uint64_t> SlotOrders::NextArrivalAfter(std::uint64_t now_ns) 
     return next;
 }
 
+void SlotOrders::CancelComponent(const std::string& component_id, std::vector<Trade>& trades) {
+    for (WorkingOrder& order : orders_) {
+        if (order.leaves && order.component_id == component_id) {
+            PushCancel(order, trades);
+        }
+    }
+    Reap();
+}
+
 void SlotOrders::MatchDue(std::uint64_t pop_ts_ns, std::vector<Level>& bids,
                           std::vector<Level>& asks, double tick_size, ImpactState* impact,
                           const std::string& component_id, std::vector<Trade>& trades,

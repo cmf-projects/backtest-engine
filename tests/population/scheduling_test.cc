@@ -252,6 +252,103 @@ TEST(SchedulingBundle, UnrelatedInstrumentCannotChangeFillTimeOrRefillRemainder)
     }
 }
 
+TEST(SchedulingSlots, ForeignArrivalDoesNotExposeIntermediateBook) {
+    for (bool journal : {false, true}) {
+        for (bool foreign_order : {false, true}) {
+            Replay replay({Quote(0, 101, 1), Quote(4 * kMs, 100, 1),
+                           Quote(6 * kMs, 101, 1), Quote(10 * kMs, 101, 1)},
+                          journal, 10 * kMs, {{.slot_id = 1, .delta_ns = kMs},
+                                            {.slot_id = 2, .delta_ns = 5 * kMs}});
+            replay.Submit(Buy(1, 100));
+            if (foreign_order) replay.Submit(Buy(1, 98, 1, 2, TimeInForce::Ioc));
+            int ticks = 0;
+            while (replay.Advance()) {
+                const auto& tick = replay.pop->MakeTick();
+                ASSERT_LE(++ticks, 3);
+                EXPECT_TRUE(tick.books.empty());
+                EXPECT_EQ(tick.slots[0].n_books, 0u);
+                EXPECT_TRUE(tick.slots[0].trades.empty());
+                if (tick.pop_ts_ns == kStart + 5 * kMs) {
+                    ASSERT_EQ(tick.slots[1].n_books, 1u);
+                    ASSERT_EQ(tick.slots[1].trades.size(), 1u);
+                    EXPECT_EQ(tick.slots[1].trades.front().exec_type, ExecType::Cancel);
+                }
+            }
+            EXPECT_EQ(ticks, foreign_order ? 3 : 2);
+            EXPECT_EQ(replay.pop->SlotBook(1)->LiveCount(), 1u);
+        }
+    }
+}
+
+TEST(SchedulingSlots, LastInputConsumedByForeignArrivalStillReachesGrid) {
+    for (bool journal : {false, true}) {
+        Replay replay({Quote(0, 101), Quote(4 * kMs, 100)}, journal, 10 * kMs,
+                      {{.slot_id = 1, .delta_ns = kMs}, {.slot_id = 2, .delta_ns = 5 * kMs}});
+        replay.Submit(Buy(1, 100));
+        replay.Submit(Buy(1, 98, 1, 2, TimeInForce::Ioc));
+        for (auto offset : {kMs, 5 * kMs}) {
+            ASSERT_TRUE(replay.Advance());
+            const auto& tick = replay.pop->MakeTick();
+            EXPECT_EQ(tick.pop_ts_ns, kStart + offset);
+            EXPECT_TRUE(tick.slots[0].trades.empty());
+        }
+        ASSERT_TRUE(replay.Advance());
+        const auto& tick = replay.pop->MakeTick();
+        EXPECT_EQ(tick.pop_ts_ns, kStart + 10 * kMs);
+        ASSERT_EQ(tick.slots[0].trades.size(), 1u);
+        EXPECT_EQ(tick.slots[0].trades.front().exec_type, ExecType::Fill);
+        EXPECT_FALSE(replay.Advance());
+    }
+}
+
+TEST(SchedulingGrid, ArrivalDoesNotShortenSessionGap) {
+    constexpr auto gap = kSessionGapNs + kMs;
+    for (bool journal : {false, true}) {
+        Replay replay({Quote(0), Quote(gap, 102), Quote(gap + 100 * kMs, 103)}, journal,
+                      100 * kMs, {{.slot_id = 1, .delta_ns = 2 * kMs}});
+        replay.Submit(Buy(1, 98, 1, 1, TimeInForce::Ioc));
+        for (auto offset : {2 * kMs, gap, gap + 100 * kMs}) {
+            ASSERT_TRUE(replay.Advance());
+            EXPECT_EQ(replay.pop->MakeTick().pop_ts_ns, kStart + offset);
+        }
+        EXPECT_FALSE(replay.Advance());
+    }
+}
+
+TEST(SchedulingJournal, ExpiryCancelsInFlightAndRestingOrdersBeforeEnd) {
+    constexpr std::uint64_t start = 1'767'311'999'999'000'000ULL;
+    const std::string symbol = "FCEU_SI_20260101_PS";
+    Population pop(std::vector<SlotConfig>{{.slot_id = 1, .delta_ns = 2 * kMs},
+                                            {.slot_id = 2, .delta_ns = kMs / 2}});
+    auto quote = Quote(0);
+    quote.ts_ns = start;
+    pop.Observe(symbol, 0.01, quote);
+    pop.StartAt(start);
+    (void)pop.MakeTick();
+    OrderBatch batch;
+    batch.orders = {Buy(1, 101, 1, 1, TimeInForce::Ioc), Buy(1, 98, 1, 2)};
+    for (auto& order : batch.orders) order.component_id = symbol;
+    ASSERT_FALSE(pop.Submit(batch).HasFailure());
+    for (auto offset : {kMs / 2, 2 * kMs}) {
+        const auto next = pop.NextAdvanceTs(std::nullopt);
+        ASSERT_EQ(next, start + offset);
+        pop.DropExpired(*next);
+        pop.AdvanceTo(*next);
+        const auto& tick = pop.MakeTick();
+        for (const auto& slot : tick.slots) {
+            if (offset < kMs) {
+                EXPECT_TRUE(slot.trades.empty());
+            } else {
+                ASSERT_EQ(slot.trades.size(), 1u);
+                EXPECT_EQ(slot.trades.front().exec_type, ExecType::Cancel);
+                EXPECT_EQ(slot.trades.front().component_id, symbol);
+                EXPECT_EQ(pop.SlotBook(slot.slot_id)->LiveCount(), 0u);
+            }
+        }
+    }
+    EXPECT_FALSE(pop.NextAdvanceTs(std::nullopt));
+}
+
 TEST(SchedulingSlots, EachSlotArrivesAtItsOwnDelay) {
     Replay replay({Quote(0), Quote(10 * kMs, 100.02)}, false, -1,
                   {{.slot_id = 1, .delta_ns = 2 * kMs}, {.slot_id = 2, .delta_ns = kMs}});
