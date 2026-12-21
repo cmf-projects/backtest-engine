@@ -14,7 +14,7 @@
 
 namespace transport {
 
-// Successful OrdersAck: the batch is accepted, but no input rows remain.
+// Successful OrdersAck after the final common market observation.
 inline constexpr char kMarketEof[] = "market_eof=true";
 
 using TickSizeByComponent = std::unordered_map<std::string, double>;

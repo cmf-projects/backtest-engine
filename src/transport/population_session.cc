@@ -311,11 +311,11 @@ PopulationSession::Step PopulationSession::OnOrders(const std::vector<std::uint8
               order_batch_buf_.cancels.size());
 #endif
     auto ack = MakeOrdersAckOk();
-    const bool exhausted = journals_.empty()
+    const bool input_exhausted = journals_.empty()
         ? pop_->TapeExhausted()
         : std::none_of(journals_.begin(), journals_.end(),
                        [](const JournalHead& head) { return head.ok; });
-    if (exhausted) {
+    if (input_exhausted && !pop_->HasPendingCommonTick()) {
         ack.message = kMarketEof;
     }
     EncodeBusOrdersAckInto(ack, encode_buf_);
