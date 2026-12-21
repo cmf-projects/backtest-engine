@@ -318,7 +318,7 @@ TEST(BusFraming, MissingComponentClearsLevelsKeepsCapacity) {
     constexpr BusPrice k100{.whole = 100, .frac = 0};
     constexpr BusPrice k101{.whole = 101, .frac = 0};
 
-    auto encode = [](bool with_fut) {
+    auto encode = [k100, k101](bool with_fut) {
         BusTick tick;
         tick.pop_ts_ns = 1;
         tick.n_books = with_fut ? 2 : 1;
