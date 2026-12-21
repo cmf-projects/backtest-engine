@@ -1559,6 +1559,10 @@ TEST_P(MixedOpen, MergesBothFeedsBeforeMatchingAndDrainsAfterBothEnd) {
     open.slots[0].delta_ns = 3 * ms;
     open.slot_observations = true;
 
+    const auto arrival = named + open.slots[0].delta_ns;
+    // In the -3 case the ask moves and the journal opens exactly as the IOC arrives.
+    const bool simultaneous = arrival == kJournalTs;
+    const auto move = simultaneous ? arrival : named + (fixed ? 1 : 2) * ms;
     const auto path = TempSockPath();
     auto listener = UdsListener::Bind(path);
     QueueRegistry registry;
@@ -1569,7 +1573,7 @@ TEST_P(MixedOpen, MergesBothFeedsBeforeMatchingAndDrainsAfterBothEnd) {
         ASSERT_EQ(ServeCreateQueues(conn, registry).status, AckStatus::Ok);
         auto cfg = MakeMixedCfg(open, {
             Ev(1, named, {{99, 1}}, {{101, 1}}),
-            Ev(2, named + (fixed ? 1 : 2) * ms, {{99, 1}}, {{110, 1}}),
+            Ev(2, move, {{99, 1}}, {{110, 1}}),
             Ev(3, last, {{99, 1}}, {{111, 1}})});
         cfg.source_snapshot_keyframes = true;
         PopulationSession session(conn, registry, std::move(cfg));
@@ -1589,14 +1593,16 @@ TEST_P(MixedOpen, MergesBothFeedsBeforeMatchingAndDrainsAfterBothEnd) {
     ASSERT_TRUE(RecvMessage(out, type, payload));
     ASSERT_EQ(type, BusMsgType::OpenAck);
 
-    // The first IOC arrives between observations. The second arrives after both feeds end.
-    const auto arrival = named + open.slots[0].delta_ns;
+    // The second IOC arrives after both feeds end.
     struct ExpectedTick {
         std::uint64_t time;
         int spot_ask;  // zero means no SPOT update
     };
-    std::vector<ExpectedTick> ticks{
-        {named, 101}, {named + 2 * ms, 110}, {arrival, 0}, {last, 111}, {last + 3 * ms, 0}};
+    std::vector<ExpectedTick> ticks{{named, 101}};
+    if (fixed || !simultaneous) ticks.push_back({named + 2 * ms, simultaneous ? 0 : 110});
+    ticks.push_back({arrival, simultaneous ? 110 : 0});
+    ticks.push_back({last, 111});
+    ticks.push_back({last + 3 * ms, 0});
     if (kJournalTs < named) ticks.insert(ticks.begin(), {kJournalTs, 0});
     if (kJournalTs > last) ticks.insert(ticks.end() - 1, {kJournalTs, 0});
     for (const auto [now, spot_ask] : ticks) {
@@ -1610,22 +1616,26 @@ TEST_P(MixedOpen, MergesBothFeedsBeforeMatchingAndDrainsAfterBothEnd) {
         ASSERT_EQ(tick.slots.size(), 1u);
         const auto& slot = tick.slots[0];
         if (now <= final_market) {
-            const auto& books = tick.n_books ? tick.books : slot.books;
             bool saw_journal = false;
             std::int64_t ask = 0;
-            const auto count = tick.n_books ? tick.n_books : slot.n_books;
-            for (std::uint32_t i = 0; i < count; ++i) {
-                const auto& book = books.at(i);
-                ASSERT_EQ(book.asks.size(), 1u);
-                if (book.component_id == "SPOT") {
-                    ask = book.asks[0].price.whole;
-                } else {
-                    EXPECT_EQ(book.component_id, "SILZ5");
-                    EXPECT_EQ(book.asks[0].price.whole, 54);
-                    EXPECT_EQ(book.asks[0].price.frac, 10);
-                    saw_journal = true;
+            const auto check_books = [&](const auto& batch) {
+                for (std::uint32_t i = 0; i < batch.n_books; ++i) {
+                    const auto& book = batch.books.at(i);
+                    ASSERT_EQ(book.asks.size(), 1u);
+                    if (book.component_id == "SPOT") {
+                        EXPECT_EQ(ask, 0);
+                        ask = book.asks[0].price.whole;
+                    } else {
+                        EXPECT_FALSE(saw_journal);
+                        EXPECT_EQ(book.component_id, "SILZ5");
+                        EXPECT_EQ(book.asks[0].price.whole, 54);
+                        EXPECT_EQ(book.asks[0].price.frac, 10);
+                        saw_journal = true;
+                    }
                 }
-            }
+            };
+            check_books(tick);
+            check_books(slot);
             EXPECT_EQ(ask, spot_ask);
             EXPECT_EQ(saw_journal, now == kJournalTs);
         }
@@ -1663,7 +1673,7 @@ TEST_P(MixedOpen, MergesBothFeedsBeforeMatchingAndDrainsAfterBothEnd) {
 }
 
 INSTANTIATE_TEST_SUITE_P(NamedFirstTiedJournalFirst, MixedOpen,
-                         ::testing::Combine(::testing::Values(-6, -2, 0, 2), ::testing::Bool()));
+                         ::testing::Combine(::testing::Values(-6, -3, -2, 0, 2), ::testing::Bool()));
 
 // Real FeatherJournal -> session scheduler -> wire tick, with no intervening rows.
 TEST(PopulationSession, JournalDeliversArrivalAndCancelBetweenSnapshots) {
