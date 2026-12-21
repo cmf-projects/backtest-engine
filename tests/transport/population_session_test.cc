@@ -290,6 +290,7 @@ static void CheckPopulationReplay(bool source_keyframes) {
             return;
         }
 
+        EXPECT_EQ(open_ack.message, source_keyframes ? "source_snapshot_keyframes=true" : "");
         if (!RecvMessage(out, type, payload) || type != BusMsgType::Tick) {
             return;
         }
