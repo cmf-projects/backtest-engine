@@ -97,6 +97,7 @@ private:
     std::unique_ptr<population::Population> pop_;
     std::vector<std::uint8_t> encode_buf_;  // reused by Encode*Into
     std::vector<std::uint8_t> recv_buf_;    // reused by TryRecv
+    bool slot_observations_ = false;
     BusTick tick_buf_;                      // reused by ToBusTickInto
     BusOrderBatch order_batch_buf_;         // reused by OnOrders decode
     population::OrderBatch domain_batch_;   // reused by ToOrderBatchInto

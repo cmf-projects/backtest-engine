@@ -575,6 +575,7 @@ const TickView& Population::MakeTick() {
         slot_tick.slot_id = cfg.slot_id;
         // Swap keeps a capacitous trades buffer in the slot for MatchDue.
         SlotState& state = slot_state_[si];
+        slot_tick.observe = state.observe;
         slot_tick.trades.swap(state.pending);
         state.pending.clear();
         if (shared || !state.observe) {

@@ -122,7 +122,7 @@ PopulationSession::Step PopulationSession::SendTickFromPopulation() {
 #if CMF_HOT_LOG
     const auto t0 = std::chrono::steady_clock::now();
 #endif
-    ToBusTickInto(pop_->MakeTick(), tick_buf_, tick_sizes_);
+    ToBusTickInto(pop_->MakeTick(), tick_buf_, tick_sizes_, slot_observations_);
 #if CMF_HOT_LOG
     const auto t1 = std::chrono::steady_clock::now();
 #endif
@@ -187,6 +187,7 @@ PopulationSession::Step PopulationSession::OnOpen(const std::vector<std::uint8_t
         return FinishFatal(ErrorCode::Internal, why.empty() ? "bad Open" : why, false);
     }
     try {
+        slot_observations_ = open.slot_observations;
         tick_sizes_.clear();
         std::vector<population::ComponentSpec> specs;
         specs.reserve(open.components.size());
@@ -316,7 +317,7 @@ PopulationSession::Step PopulationSession::OnOrders(const std::vector<std::uint8
         : std::none_of(journals_.begin(), journals_.end(),
                        [](const JournalHead& head) { return head.ok; });
     if (input_exhausted && !pop_->HasPendingCommonTick()) {
-        ack.message = kMarketEof;
+        ack.message = kMarketEofMessage;
     }
     EncodeBusOrdersAckInto(ack, encode_buf_);
     if (!SendOut(BusMsgType::OrdersAck, encode_buf_)) {

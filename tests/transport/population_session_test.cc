@@ -1284,13 +1284,16 @@ TEST(PopulationSession, FullRingTimeoutIsFatal) {
     EXPECT_EQ(registry.size(), 0u);
 }
 
-TEST(PopulationSession, LastCommonAfterForeignOrder) {
+class LastCommonAfterForeignOrder : public ::testing::TestWithParam<bool> {};
+
+TEST_P(LastCommonAfterForeignOrder, DeliversFinalObservationBeforeEof) {
     constexpr std::uint64_t ms = 1'000'000;
     for (bool journal : {false, true}) {
         SCOPED_TRACE(journal);
         for (bool active_b : {false, true}) {
             SCOPED_TRACE(active_b);
             auto open = MakeTestOpen("last-common", 2);
+            const bool opt_in = GetParam();
             // The Feather fixture ends two minutes after its first row. In
             // both runs B's first arrival reads the last row halfway to the grid.
             const std::uint64_t delay_b = journal ? 120'000 * ms : 5 * ms;
@@ -1326,6 +1329,8 @@ TEST(PopulationSession, LastCommonAfterForeignOrder) {
             UdsConn conn(raw);
             const auto ack = RequestCreateQueues(conn, CreateQueues{.population_id = open.population_id});
             ASSERT_EQ(ack.status, AckStatus::Ok);
+            EXPECT_EQ(ack.message, transport::kSlotObservations);
+            open.slot_observations = opt_in && ack.message == transport::kSlotObservations;
             SpscBus out(registry.FindOut(ack.out_queue));
             SpscBus in(registry.FindIn(ack.in_queue));
             ASSERT_TRUE(in.TrySend(BusMsgType::Open, EncodeBusOpen(open)));
@@ -1348,6 +1353,8 @@ TEST(PopulationSession, LastCommonAfterForeignOrder) {
                 ASSERT_EQ(tick.slots.size(), 2u);
                 if (ticks == 1) start = tick.pop_ts_ns;
                 const auto elapsed = tick.pop_ts_ns - start;
+                EXPECT_EQ(tick.slots[0].observe, !opt_in || elapsed != delay_b);
+                EXPECT_EQ(tick.slots[1].observe, !opt_in || elapsed != grid + ms);
                 if (elapsed == grid) {
                     EXPECT_GT(tick.slots[0].n_books, 0u);
                 }
@@ -1388,6 +1395,8 @@ TEST(PopulationSession, LastCommonAfterForeignOrder) {
         }
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(LegacyAndOptIn, LastCommonAfterForeignOrder, ::testing::Bool());
 
 // Real FeatherJournal -> session scheduler -> wire tick, with no intervening rows.
 TEST(PopulationSession, JournalDeliversArrivalAndCancelBetweenSnapshots) {

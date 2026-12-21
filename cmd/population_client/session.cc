@@ -2,7 +2,7 @@
 #include "session.hpp"
 
 #include "transport/bus_framing.hpp"
-#include "transport/bus_population_map.hpp"
+#include "transport/bus_messages.hpp"
 #include "transport/spsc_bus.hpp"
 
 #include <chrono>
@@ -173,7 +173,7 @@ bool RunPopulationLoop(PopHandle& pop, const Config& cfg, EndedHub& hub) {
                 pop.error = "OrdersAck reject: " + orders_ack.message;
                 return false;
             }
-            market_eof = orders_ack.message == transport::kMarketEof;
+            market_eof = orders_ack.message == transport::kMarketEofMessage;
         }
 
         EncodeBusAdvanceInto(encode_buf);
