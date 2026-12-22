@@ -18,6 +18,8 @@ namespace population {
 //   was seeded with. A side longer than 64 rows is a per-slot Keyframe.
 // - With source_snapshot_keyframes, every newly visible source snapshot
 //   produces a Keyframe. Only changes to the same source view use Diff.
+// - source_ts_ns is the visible tape snapshot time, including for patches
+//   caused only by impact or recovery. Delivery time is TickView::pop_ts_ns.
 
 enum class BookPatchKind {
     Keyframe,
@@ -29,6 +31,7 @@ struct SharedBookView {
     BookPatchKind kind = BookPatchKind::Keyframe;
     std::vector<Level> bids;
     std::vector<Level> asks;
+    std::uint64_t source_ts_ns = 0;
 };
 
 // Per-component book update inside one strategy's SlotTick.
@@ -37,6 +40,7 @@ struct SlotBookUpdateView {
     BookPatchKind kind = BookPatchKind::Diff;
     std::vector<Level> bids;
     std::vector<Level> asks;
+    std::uint64_t source_ts_ns = 0;
 };
 
 struct SlotTickView {
@@ -50,7 +54,7 @@ struct SlotTickView {
 
 struct TickView {
     std::uint64_t pop_ts_ns = 0;
-    std::vector<SharedBookView> books;  // shared seed (unused when md_lag differs)
+    std::vector<SharedBookView> books;  // shared seed when levels and any requested source times agree
     std::vector<SlotTickView> slots;
 };
 

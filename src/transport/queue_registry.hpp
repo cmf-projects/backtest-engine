@@ -20,11 +20,12 @@ struct QueuePair {
     std::string in_name;   // engine → venue (shm)
     ShmQueueMapping out;
     ShmQueueMapping in;
+    bool source_timestamps = false;
 };
 
 class QueueRegistry {
 public:
-    [[nodiscard]] CreateAck Create(const std::string& population_id) {
+    [[nodiscard]] CreateAck Create(const std::string& population_id, bool source_timestamps = false) {
         if (population_id.empty() || !IsValidPopulationId(population_id)) {
             return MakeCreateReject(population_id, ErrorCode::InvalidPopulationId,
                                     population_id.empty() ? "empty population_id"
@@ -55,6 +56,7 @@ public:
 
         auto pair = std::make_unique<QueuePair>();
         pair->population_id = population_id;
+        pair->source_timestamps = source_timestamps;
         pair->out_name = out_name;
         pair->in_name = in_name;
         pair->out = std::move(*out);
@@ -66,7 +68,7 @@ public:
         by_pop_.emplace(population_id, std::move(pair));
 
         auto ack = MakeCreateOk(population_id, raw->out_name, raw->in_name);
-        ack.message = kSlotObservations;
+        ack.message = source_timestamps ? kSourceTimestamps : kSlotObservations;
         return ack;
     }
 

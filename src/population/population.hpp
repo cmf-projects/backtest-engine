@@ -69,7 +69,8 @@ public:
     // trades. The first tick's common book is `Tick.books`; later patches
     // are per slot. Reuses internal scratch; valid until the next
     // MakeTick/Advance/Submit.
-    [[nodiscard]] const TickView& MakeTick();
+    // Legacy sessions can share equal levels across different source times.
+    [[nodiscard]] const TickView& MakeTick(bool source_timestamps = true);
 
     // Validate + accept into working (effective_ts = pop_ts + Δ). No match.
     // Wire: no failures → OrdersAck ok; else OrdersAck.errors[] (no partial applies).
@@ -164,9 +165,9 @@ private:
     void ApplyMergedStep(const MergedStep& step);
     void TrimWindowForLags();
     void MatchDueIfNeeded();
-    // First send, and only when every slot sees the same book: one shared
-    // keyframe per component. Records that book as each slot's last send.
-    [[nodiscard]] bool SeedSharedFirstTick();
+    // Seed common books on the first send. True if all components were shared.
+    // With timestamps, distinct views go in the corresponding slot updates.
+    [[nodiscard]] bool SeedSharedFirstTick(bool source_timestamps);
 
     [[nodiscard]] OrderResult ValidateNewOrder(const NewOrder& order) const;
     [[nodiscard]] OrderResult ValidateCancel(const CancelOrder& cancel) const;

@@ -31,7 +31,8 @@ void ToOrderBatchInto(const BusOrderBatch& in, population::OrderBatch& out,
 void PrepareTickStorage(BusTick& out, std::size_t n_slots, std::size_t n_components);
 
 void ToBusTickInto(const population::TickView& in, BusTick& out,
-                   const TickSizeByComponent& tick_sizes, bool slot_observations = false);
+                   const TickSizeByComponent& tick_sizes, bool slot_observations = false,
+                   bool source_timestamps = false);
 
 [[nodiscard]] BusPrice ToBusPrice(double price, double tick_size);
 [[nodiscard]] double FromBusPrice(const BusPrice& px, double tick_size);

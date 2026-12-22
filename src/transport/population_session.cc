@@ -56,6 +56,7 @@ PopulationSession::PopulationSession(UdsConn& conn, QueueRegistry& registry, Ses
     if (pair == nullptr) {
         return;
     }
+    source_timestamps_ = pair->source_timestamps;
     out_ = SpscBus(pair->out.get());
     in_ = SpscBus(pair->in.get());
 }
@@ -132,7 +133,8 @@ PopulationSession::Step PopulationSession::SendTickFromPopulation(bool market_dr
 #if CMF_HOT_LOG
     const auto t0 = std::chrono::steady_clock::now();
 #endif
-    ToBusTickInto(pop_->MakeTick(), tick_buf_, tick_sizes_, slot_observations_);
+    ToBusTickInto(pop_->MakeTick(source_timestamps_), tick_buf_, tick_sizes_,
+                  slot_observations_, source_timestamps_);
     tick_buf_.market_drain = market_drain;
 #if CMF_HOT_LOG
     const auto t1 = std::chrono::steady_clock::now();

@@ -3,6 +3,7 @@
 #include "population/price_ticks.hpp"
 
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 
 namespace transport {
@@ -175,8 +176,17 @@ void PrepareTickStorage(BusTick& out, std::size_t n_slots, std::size_t n_compone
 }
 
 void ToBusTickInto(const population::TickView& in, BusTick& out,
-                   const TickSizeByComponent& tick_sizes, bool slot_observations) {
+                   const TickSizeByComponent& tick_sizes, bool slot_observations,
+                   bool source_timestamps) {
     out.pop_ts_ns = in.pop_ts_ns;
+    const auto map_book = [&](const auto& book, BusBookUpdate& u) {
+        u.component_id = book.component_id;
+        u.kind = ToBusPatchKind(book.kind);
+        u.source_ts_ns = source_timestamps ? std::optional{book.source_ts_ns} : std::nullopt;
+        const double tick_size = TickSizeOf(tick_sizes, book.component_id);
+        AppendLevelsInto(u.bids, book.bids, tick_size);
+        AppendLevelsInto(u.asks, book.asks, tick_size);
+    };
     if (out.books.size() < in.books.size()) {
         const std::size_t born = out.books.size();
         out.books.resize(in.books.size());
@@ -186,13 +196,7 @@ void ToBusTickInto(const population::TickView& in, BusTick& out,
     }
     out.n_books = static_cast<std::uint32_t>(in.books.size());
     for (std::uint32_t i = 0; i < out.n_books; ++i) {
-        const auto& book = in.books[i];
-        BusBookUpdate& u = out.books[i];
-        u.component_id = book.component_id;
-        u.kind = ToBusPatchKind(book.kind);
-        const double ts = TickSizeOf(tick_sizes, book.component_id);
-        AppendLevelsInto(u.bids, book.bids, ts);
-        AppendLevelsInto(u.asks, book.asks, ts);
+        map_book(in.books[i], out.books[i]);
     }
     for (std::size_t si = 0; si < in.slots.size(); ++si) {
         const auto& slot = in.slots[si];
@@ -208,13 +212,7 @@ void ToBusTickInto(const population::TickView& in, BusTick& out,
         }
         st.n_books = slot.n_books;
         for (std::uint32_t bi = 0; bi < st.n_books; ++bi) {
-            const auto& book = slot.books[bi];
-            BusBookUpdate& u = st.books[bi];
-            u.component_id = book.component_id;
-            u.kind = ToBusPatchKind(book.kind);
-            const double ts = TickSizeOf(tick_sizes, book.component_id);
-            AppendLevelsInto(u.bids, book.bids, ts);
-            AppendLevelsInto(u.asks, book.asks, ts);
+            map_book(slot.books[bi], st.books[bi]);
         }
         if (st.trades.size() != slot.trades.size()) {
             st.trades.resize(slot.trades.size());
