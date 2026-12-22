@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <stdexcept>
 #include <tuple>
 #include <vector>
 
@@ -26,6 +27,36 @@ NewOrder Buy(std::uint64_t id = 1, double price = 100.01, std::uint64_t qty = 1,
              std::uint32_t slot = 1, TimeInForce tif = TimeInForce::Day) {
     return {.slot_id = slot, .client_order_id = id, .component_id = "C1",
             .side = Side::Buy, .price = price, .qty = qty, .tif = tif};
+}
+
+TEST(SchedulingMixed, JournalExpiryKeepsDatedNamedTape) {
+    constexpr auto midnight = 1'767'312'000'000'000'000ULL;  // 2026-01-02 UTC
+    const auto first = Quote(midnight - kMs - kStart);
+    const auto last = Quote(midnight + kMs - kStart, 102);
+    Population pop("NAMED_20260101", 0.01, std::make_unique<FakeTape>(std::vector{first, last}),
+                   {{.slot_id = 1, .delta_ns = kMs}});
+    ASSERT_TRUE(pop.Observe("J_20260101", 0.01, first));
+    pop.StartAt(first.ts_ns);
+    (void)pop.MakeTick();
+
+    pop.DropExpired(last.ts_ns);
+    EXPECT_EQ(pop.FindComponent("J_20260101"), nullptr);
+    ASSERT_NE(pop.FindComponent("NAMED_20260101"), nullptr);
+    pop.AdvanceTo(last.ts_ns);
+    ASSERT_TRUE(pop.book().present());
+    EXPECT_EQ(pop.book().current().ts_ns, last.ts_ns);
+    EXPECT_DOUBLE_EQ(pop.book().current().asks.at(0).price, 102);
+}
+
+TEST(SchedulingMixed, JournalCannotClaimNamedIdBeforeFirstTapeRow) {
+    Population pop("C1", 0.01, std::make_unique<FakeTape>(std::vector{Quote(kMs)}),
+                   {{.slot_id = 1, .delta_ns = kMs}});
+    EXPECT_THROW(pop.Observe("C1", 0.1, Quote(0, 110)), std::invalid_argument);
+    EXPECT_FALSE(pop.book().present());
+    pop.StartAt(kStart + kMs);
+    ASSERT_TRUE(pop.book().present());
+    EXPECT_DOUBLE_EQ(pop.book().tick_size(), 0.01);
+    EXPECT_DOUBLE_EQ(pop.book().current().asks.at(0).price, 100.01);
 }
 
 // Exercise both entry points: merged Tape and the Observe/AdvanceTo journal API.

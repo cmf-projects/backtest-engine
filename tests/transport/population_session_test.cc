@@ -1,3 +1,4 @@
+#include "dataset/make_tape.hpp"
 #include "transport/bus_framing.hpp"
 #include "transport/bus_messages.hpp"
 #include "transport/population_session.hpp"
@@ -9,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -131,7 +133,7 @@ SessionConfig MakeCfg(std::string population_id, std::vector<SnapshotEvent> even
 }
 
 void ExpectOpenRejected(const std::string& population_id, BusOpen open,
-                        const std::string& message_part) {
+                        const std::string& message_part, std::optional<std::uint64_t> first_ts = 1) {
     const std::string path = TempSockPath();
     auto listener = UdsListener::Bind(path);
     QueueRegistry registry;
@@ -149,8 +151,10 @@ void ExpectOpenRejected(const std::string& population_id, BusOpen open,
         if (ServeCreateQueues(conn, registry).status != AckStatus::Ok) {
             return;
         }
-        PopulationSession session(
-            conn, registry, MakeCfg(population_id, {Ev(1, 1, {{1.0, 1}}, {{2.0, 1}})}));
+        SessionConfig cfg;
+        cfg.population_id = population_id;
+        if (first_ts) cfg = MakeCfg(population_id, {Ev(1, *first_ts, {{1.0, 1}}, {{2.0, 1}})});
+        PopulationSession session(conn, registry, std::move(cfg));
         status = session.Run();
     });
 
@@ -177,6 +181,10 @@ void ExpectOpenRejected(const std::string& population_id, BusOpen open,
         EXPECT_EQ(type, BusMsgType::OpenAck);
         ASSERT_TRUE(DecodeBusOpenAck(payload.data(), payload.size(), open_ack));
         EXPECT_EQ(open_ack.status, AckStatus::Error);
+        if (open_ack.status != AckStatus::Error) {
+            (void)in.TrySend(BusMsgType::Close, EncodeBusClose());
+            return;
+        }
         EXPECT_FALSE(open_ack.message.empty());
 
         while (RecvMessage(out, type, payload, std::chrono::milliseconds(50))) {
@@ -1234,6 +1242,10 @@ static SessionEnded ExpectFatalOnAdvance(const BusOpen& open, SessionConfig cfg)
 
         ASSERT_TRUE(RecvMessage(out, type, payload));
         EXPECT_EQ(type, BusMsgType::Error);
+        if (type != BusMsgType::Error) {
+            (void)in.TrySend(BusMsgType::Close, EncodeBusClose());
+            return;
+        }
         transport::BusError err;
         ASSERT_TRUE(DecodeBusError(payload.data(), payload.size(), err));
         EXPECT_FALSE(err.message.empty());
@@ -1588,6 +1600,199 @@ TEST_P(LastCommonAfterForeignOrder, DeliversFinalObservationBeforeEof) {
 
 INSTANTIATE_TEST_SUITE_P(LegacyAndOptIn, LastCommonAfterForeignOrder,
                          ::testing::Combine(::testing::Bool(), ::testing::Bool()));
+
+// The entire Jan 2 journal is one SILZ5 snapshot at 00:01 UTC.
+constexpr std::uint64_t kJournalTs = 1'735'776'060'000'000'000ULL;
+
+BusOpen MakeMixedOpen() {
+    auto open = MakeTestOpen("mixed-open", 1);
+    open.components.push_back(BusComponent{
+        .component_id = "FUT", .role = BusAssetRole::Future,
+        .dataset_path = std::string(CMF_TESTDATA_DIR) + "/dataset/bbo_1m/20250102/GLBX-TEST",
+        .class_code = "GLBX", .sec_code = "*", .tick_size = "0.001"});
+    return open;
+}
+
+SessionConfig MakeMixedCfg(const BusOpen& open, std::vector<SnapshotEvent> spot) {
+    SessionConfig cfg;
+    cfg.population_id = open.population_id;
+    cfg.make_tape = [spot = std::move(spot)](const BusComponent& component) mutable -> population::TapePtr {
+        if (component.component_id == "SPOT") return std::make_unique<FakeTape>(std::move(spot));
+        return dataset::MakeTape(component.dataset_path, component.sec_code);
+    };
+    return cfg;
+}
+
+TEST(PopulationSession, MixedOpenRejectsIdConflictOnFirstTick) {
+    auto open = MakeMixedOpen();
+    open.components.front().component_id = "SILZ5";
+    ExpectOpenRejected(open.population_id, open, "conflicts with named component_id SILZ5", kJournalTs);
+}
+
+TEST(PopulationSession, MixedOpenReservesEmptyNamedTapeOnFirstTick) {
+    auto open = MakeMixedOpen();
+    auto& empty = open.components.front();
+    empty.component_id = "SILZ5";
+    empty.dataset_path = open.components.back().dataset_path;
+    empty.sec_code = "ABSENT";
+    // Use the real Feather reader. The two grids would decode 54.010 as 54.10.
+    ExpectOpenRejected(open.population_id, open, "conflicts with named component_id SILZ5", std::nullopt);
+}
+
+TEST(PopulationSession, MixedOpenReservesEmptyNamedTapeOnAdvance) {
+    auto open = MakeMixedOpen();
+    open.components.push_back(BusComponent{
+        .component_id = "SILZ5", .role = BusAssetRole::Future,
+        .dataset_path = open.components.back().dataset_path,
+        .class_code = "GLBX", .sec_code = "ABSENT", .tick_size = "0.01"});
+    auto cfg = MakeMixedCfg(open, {Ev(1, 100, {{99, 1}}, {{101, 1}})});
+    const auto ended = ExpectFatalOnAdvance(open, std::move(cfg));
+    EXPECT_NE(ended.message.find("conflicts with named component_id SILZ5"), std::string::npos);
+}
+
+TEST(PopulationSession, MixedOpenReportsIdConflictOnAdvance) {
+    auto open = MakeMixedOpen();
+    open.components.front().component_id = "SILZ5";
+    auto cfg = MakeCfg(open.population_id, {Ev(1, 100, {{99, 1}}, {{101, 1}})});
+    const auto ended = ExpectFatalOnAdvance(open, std::move(cfg));
+    EXPECT_NE(ended.message.find("conflicts with named component_id SILZ5"), std::string::npos);
+}
+
+class MixedOpen : public ::testing::TestWithParam<std::tuple<int, bool>> {};
+
+TEST_P(MixedOpen, MergesBothFeedsBeforeMatchingAndDrainsAfterBothEnd) {
+    constexpr std::int64_t ms = 1'000'000;
+    const auto [offset_ms, fixed] = GetParam();
+    const std::uint64_t named = static_cast<std::int64_t>(kJournalTs) + offset_ms * ms;
+    const auto last = named + 4 * ms;
+    const auto final_market = std::max(last, kJournalTs);
+    auto open = MakeMixedOpen();
+    // An empty tape with a distinct ID must not affect the journal or the clock.
+    if (kJournalTs < named) {
+        open.components.push_back(BusComponent{
+            .component_id = "UNUSED", .role = BusAssetRole::Future,
+            .dataset_path = open.components.back().dataset_path,
+            .class_code = "GLBX", .sec_code = "ABSENT", .tick_size = "0.01"});
+    }
+    open.step_ns = fixed ? 2 * ms : -1;
+    open.slots[0].delta_ns = 3 * ms;
+    open.slot_observations = true;
+
+    const auto arrival = named + open.slots[0].delta_ns;
+    // In the -3 case the ask moves and the journal opens exactly as the IOC arrives.
+    const bool simultaneous = arrival == kJournalTs;
+    const auto move = simultaneous ? arrival : named + (fixed ? 1 : 2) * ms;
+    const auto path = TempSockPath();
+    auto listener = UdsListener::Bind(path);
+    QueueRegistry registry;
+    std::jthread server([&] {
+        const int raw = listener.AcceptTimeout(5000);
+        ASSERT_GE(raw, 0);
+        UdsConn conn(raw);
+        ASSERT_EQ(ServeCreateQueues(conn, registry).status, AckStatus::Ok);
+        auto cfg = MakeMixedCfg(open, {
+            Ev(1, named, {{99, 1}}, {{101, 1}}),
+            Ev(2, move, {{99, 1}}, {{110, 1}}),
+            Ev(3, last, {{99, 1}}, {{111, 1}})});
+        cfg.source_snapshot_keyframes = true;
+        PopulationSession session(conn, registry, std::move(cfg));
+        EXPECT_EQ(session.Run(), FinishSessionStatus::ClosedByClient);
+    });
+
+    const int raw = UdsConnect(path);
+    ASSERT_GE(raw, 0);
+    UdsConn conn(raw);
+    const auto ack = RequestCreateQueues(conn, CreateQueues{.population_id = open.population_id});
+    ASSERT_EQ(ack.status, AckStatus::Ok);
+    SpscBus out(registry.FindOut(ack.out_queue));
+    SpscBus in(registry.FindIn(ack.in_queue));
+    ASSERT_TRUE(in.TrySend(BusMsgType::Open, EncodeBusOpen(open)));
+    BusMsgType type{};
+    std::vector<std::uint8_t> payload;
+    ASSERT_TRUE(RecvMessage(out, type, payload));
+    ASSERT_EQ(type, BusMsgType::OpenAck);
+
+    // The second IOC arrives after both feeds end.
+    struct ExpectedTick {
+        std::uint64_t time;
+        int spot_ask;  // zero means no SPOT update
+    };
+    std::vector<ExpectedTick> ticks{{named, 101}};
+    if (fixed || !simultaneous) ticks.push_back({named + 2 * ms, simultaneous ? 0 : 110});
+    ticks.push_back({arrival, simultaneous ? 110 : 0});
+    ticks.push_back({last, 111});
+    ticks.push_back({last + 3 * ms, 0});
+    if (kJournalTs < named) ticks.insert(ticks.begin(), {kJournalTs, 0});
+    if (kJournalTs > last) ticks.insert(ticks.end() - 1, {kJournalTs, 0});
+    for (const auto [now, spot_ask] : ticks) {
+        SCOPED_TRACE(now);
+        ASSERT_TRUE(RecvMessage(out, type, payload));
+        ASSERT_EQ(type, BusMsgType::Tick);
+        BusTick tick;
+        ASSERT_TRUE(DecodeBusTick(payload.data(), payload.size(), tick));
+        EXPECT_EQ(tick.pop_ts_ns, now);
+        EXPECT_EQ(tick.market_drain, now > final_market);
+        ASSERT_EQ(tick.slots.size(), 1u);
+        const auto& slot = tick.slots[0];
+        if (now <= final_market) {
+            bool saw_journal = false;
+            std::int64_t ask = 0;
+            const auto check_books = [&](const auto& batch) {
+                for (std::uint32_t i = 0; i < batch.n_books; ++i) {
+                    const auto& book = batch.books.at(i);
+                    ASSERT_EQ(book.asks.size(), 1u);
+                    if (book.component_id == "SPOT") {
+                        EXPECT_EQ(ask, 0);
+                        ask = book.asks[0].price.whole;
+                    } else {
+                        EXPECT_FALSE(saw_journal);
+                        EXPECT_EQ(book.component_id, "SILZ5");
+                        EXPECT_EQ(book.asks[0].price.whole, 54);
+                        EXPECT_EQ(book.asks[0].price.frac, 10);
+                        saw_journal = true;
+                    }
+                }
+            };
+            check_books(tick);
+            check_books(slot);
+            EXPECT_EQ(ask, spot_ask);
+            EXPECT_EQ(saw_journal, now == kJournalTs);
+        }
+        if (now == arrival || now > final_market) {
+            ASSERT_EQ(slot.trades.size(), 1u);
+            EXPECT_EQ(slot.trades[0].client_order_id, now == arrival ? 1u : 2u);
+            EXPECT_EQ(slot.trades[0].exec_type, now == arrival ? transport::BusExecType::Cancel
+                                                               : transport::BusExecType::Fill);
+        } else {
+            EXPECT_TRUE(slot.trades.empty());
+        }
+        if (now == named || now == last) {
+            BusOrderBatch batch;
+            batch.orders.push_back(BusOrder{
+                .slot_id = 1, .client_order_id = now == named ? 1u : 2u,
+                .component_id = "SPOT", .side = BusSide::Buy,
+                .price = BusPrice{.whole = spot_ask},
+                .qty = 1, .tif = BusTimeInForce::Ioc});
+            ASSERT_TRUE(in.TrySend(BusMsgType::OrderBatch, EncodeBusOrderBatch(batch)));
+            ASSERT_TRUE(RecvMessage(out, type, payload));
+            ASSERT_EQ(type, BusMsgType::OrdersAck);
+            BusOrdersAck response;
+            ASSERT_TRUE(DecodeBusOrdersAck(payload.data(), payload.size(), response));
+            ASSERT_EQ(response.status, AckStatus::Ok);
+            EXPECT_EQ(response.message == "market_eof=true", now == final_market);
+        }
+        ASSERT_TRUE(in.TrySend(BusMsgType::Advance, EncodeBusAdvance()));
+    }
+    ASSERT_TRUE(RecvMessage(out, type, payload));
+    EXPECT_EQ(type, BusMsgType::End);
+    SessionEnded ended;
+    ASSERT_TRUE(WaitSessionEnded(conn, ended));
+    EXPECT_EQ(ended.status, SessionEndStatus::Ok);
+    ASSERT_TRUE(in.TrySend(BusMsgType::Close, EncodeBusClose()));
+}
+
+INSTANTIATE_TEST_SUITE_P(NamedFirstTiedJournalFirst, MixedOpen,
+                         ::testing::Combine(::testing::Values(-6, -3, -2, 0, 2), ::testing::Bool()));
 
 // Real FeatherJournal -> session scheduler -> wire tick, with no intervening rows.
 TEST(PopulationSession, JournalDeliversArrivalAndCancelBetweenSnapshots) {

@@ -179,6 +179,7 @@ void Population::StartAt(std::uint64_t ts_ns) {
     if (started_) {
         throw std::logic_error("population: already started");
     }
+    DrainTapesThrough(ts_ns);
     clock_.Start(ts_ns);
     started_ = true;
 }
@@ -187,6 +188,7 @@ void Population::AdvanceTo(std::uint64_t ts_ns) {
     if (!started_) {
         throw std::logic_error("population: AdvanceTo before Start");
     }
+    DrainTapesThrough(ts_ns);
     clock_.AdvanceTo(ts_ns);
     // Direct journal AdvanceTo calls without a scheduler plan are common ticks.
     const bool common = planned_ts_ != ts_ns || next_common_ts_ == ts_ns;
@@ -202,6 +204,9 @@ void Population::AdvanceTo(std::uint64_t ts_ns) {
 
 bool Population::Observe(const std::string& component_id, double tick_size, const SnapshotEvent& snap) {
     Component* component = MutableComponent(component_id);
+    if (component && component->index_ < NamedCount()) {
+        throw std::invalid_argument("population: journal conflicts with named component_id " + component_id);
+    }
     const bool born = component == nullptr;
     if (component == nullptr) {
         if (components_.size() >= kMaxComponents) {
@@ -232,7 +237,7 @@ void Population::DropExpired(std::uint64_t now_ns) {
     std::tm tm{};
     gmtime_r(&sec, &tm);
     const int today = (tm.tm_year + 1900) * 10000 + (tm.tm_mon + 1) * 100 + tm.tm_mday;
-    for (std::size_t i = 0; i < components_.size();) {
+    for (std::size_t i = NamedCount(); i < components_.size();) {
         int expiry = 0;
         const std::string& id = components_[i].component_id_;
         for (std::size_t c = 0; c + 8 <= id.size(); ++c) {
@@ -394,15 +399,10 @@ void Population::ApplyMergedStep(const MergedStep& step) {
 }
 
 void Population::Start() {
-    if (started_) {
-        throw std::logic_error("population: already started");
+    if (!merge_) {
+        throw std::logic_error("population: journal-only population requires StartAt");
     }
-    if (!merge_->NextInto(step_scratch_)) {
-        throw std::runtime_error("population: empty merged tape on Start");
-    }
-    clock_.Start(step_scratch_.ts_ns);
-    ApplyMergedStep(step_scratch_);
-    started_ = true;
+    StartAt(merge_->StartTs());
 }
 
 const SnapshotEvent* Population::ViewSnap(const SlotConfig& cfg,
@@ -718,22 +718,25 @@ bool Population::Advance() {
     if (ended_) {
         return false;
     }
-    const auto next_ts = NextAdvanceTs(merge_->PeekTs());
+    const auto next_ts = NextAdvanceTs(NextTapeTs());
     if (!next_ts) {
         ended_ = true;
         return false;
     }
-    const std::uint64_t next = *next_ts;
-    while (const auto pending = merge_->PeekTs()) {
-        if (*pending > next) {
+    AdvanceTo(*next_ts);
+    return true;
+}
+
+void Population::DrainTapesThrough(std::uint64_t ts_ns) {
+    while (const auto pending = NextTapeTs()) {
+        if (*pending > ts_ns) {
             break;
         }
 #if CMF_HOT_LOG
         const auto t0 = std::chrono::steady_clock::now();
 #endif
         if (!merge_->NextInto(step_scratch_)) {
-            ended_ = true;
-            return false;
+            throw std::logic_error("population: missing pending tape event");
         }
 #if CMF_HOT_LOG
         const auto t1 = std::chrono::steady_clock::now();
@@ -760,8 +763,6 @@ bool Population::Advance() {
         }
 #endif
     }
-    AdvanceTo(next);
-    return true;
 }
 
 void Population::SetStepNs(std::int64_t step_ns) {
